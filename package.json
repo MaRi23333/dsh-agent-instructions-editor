@@ -1,7 +1,7 @@
 {
   "name": "dsh-agent-instructions-editor",
-  "version": "0.2.6",
-  "description": "Settings-page editor for DeepSeek Harness workspace instruction files: the user-global ~/.dsh/AGENTS.md, project-chain AGENTS.md/CLAUDE.md files, and AGENTS.local.md/CLAUDE.local.md overlays, with byte-budget display and new-session hints.",
+  "version": "0.3.0",
+  "description": "Settings-page editor for DeepSeek Harness instruction files: the dual user-global ~/.dsh/AGENTS.md and ~/.agents/AGENTS.md chain, project-chain AGENTS.md/CLAUDE.md files, and AGENTS.local.md/CLAUDE.local.md overlays, with independent dual-chain byte budgets and new-session hints.",
   "keywords": [
     "deepseek-harness",
     "dsh",
@@ -53,7 +53,6 @@
     },
     "client": {
       "inject": [
-        "@deepseek-ai/dsh-client-runtime",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-api-remotes"
@@ -64,7 +63,7 @@
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/chain.test.ts tests/budget-path-write.test.ts tests/edit-state.test.ts tests/settings-compat.test.ts",
+    "test": "tsx --test tests/chain.test.ts tests/budget-path-write.test.ts tests/edit-state.test.ts tests/settings-compat.test.ts tests/ui-reload.test.ts",
     "smoke": "node scripts/smoke-host.mjs && node scripts/smoke-client.mjs",
     "check:pack": "node scripts/check-pack.mjs",
     "prepack": "pnpm run build"

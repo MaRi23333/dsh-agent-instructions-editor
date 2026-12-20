@@ -10,8 +10,10 @@ import assert from 'node:assert/strict'
 import * as path from 'node:path'
 import {
   countedGlobalBytes,
+  DEFAULT_MAX_BYTES,
   dirKey,
   enqueueWrite,
+  evaluateDualChainBudget,
   globalOverLimit,
   MAX_SOURCE_BYTES,
   mergeSessionWorkspaces,
@@ -37,6 +39,56 @@ test('countedGlobalBytes: the loader skips globals over 1 MiB', () => {
   assert.equal(globalOverLimit({ exists: true, bytes: MAX_SOURCE_BYTES }), false)
   assert.equal(globalOverLimit({ exists: true, bytes: MAX_SOURCE_BYTES + 1 }), true)
   assert.equal(globalOverLimit({ exists: false, bytes: 5 }), false)
+})
+
+// ── DSH 0.3 dual-chain independent budgets ─────────────────────────────────
+
+const KB = 1024
+
+test('evaluateDualChainBudget: 40 KB global + 40 KB project -> neither over budget', () => {
+  const budget = evaluateDualChainBudget(40 * KB, 40 * KB)
+  assert.equal(budget.userGlobal.overBudget, false)
+  assert.equal(budget.project.overBudget, false)
+  assert.equal(budget.anyOverBudget, false)
+  assert.equal(budget.userGlobal.budgetBytes, DEFAULT_MAX_BYTES)
+  assert.equal(budget.project.budgetBytes, DEFAULT_MAX_BYTES)
+  assert.equal(budget.combinedBytes, 80 * KB)
+  assert.equal(budget.combinedBudgetBytes, 2 * DEFAULT_MAX_BYTES)
+  assert.equal(budget.userGlobal.ratio, (40 * KB) / DEFAULT_MAX_BYTES)
+  assert.equal(budget.project.ratio, (40 * KB) / DEFAULT_MAX_BYTES)
+})
+
+test('evaluateDualChainBudget: 70 KB global + 10 KB project -> only global over budget', () => {
+  const budget = evaluateDualChainBudget(70 * KB, 10 * KB)
+  assert.equal(budget.userGlobal.overBudget, true)
+  assert.equal(budget.project.overBudget, false)
+  assert.equal(budget.anyOverBudget, true)
+  assert.equal(budget.combinedBytes, 80 * KB)
+})
+
+test('evaluateDualChainBudget: 10 KB global + 70 KB project -> only project over budget', () => {
+  const budget = evaluateDualChainBudget(10 * KB, 70 * KB)
+  assert.equal(budget.userGlobal.overBudget, false)
+  assert.equal(budget.project.overBudget, true)
+  assert.equal(budget.anyOverBudget, true)
+  assert.equal(budget.combinedBytes, 80 * KB)
+})
+
+test('evaluateDualChainBudget: exact 65536 boundary is not over; 65537 is over', () => {
+  const atLimit = evaluateDualChainBudget(65536, 65536)
+  assert.equal(atLimit.userGlobal.overBudget, false)
+  assert.equal(atLimit.project.overBudget, false)
+  assert.equal(atLimit.anyOverBudget, false)
+  assert.equal(atLimit.combinedBudgetBytes, 131072)
+
+  const globalOver = evaluateDualChainBudget(65537, 0)
+  assert.equal(globalOver.userGlobal.overBudget, true)
+  assert.equal(globalOver.project.overBudget, false)
+
+  const projectOver = evaluateDualChainBudget(0, 65537)
+  assert.equal(projectOver.userGlobal.overBudget, false)
+  assert.equal(projectOver.project.overBudget, true)
+  assert.equal(projectOver.anyOverBudget, true)
 })
 
 // ── AIE-PATH-004: identity keys are comparison-only and case-aware ─────────

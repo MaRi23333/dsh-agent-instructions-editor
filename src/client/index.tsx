@@ -15,11 +15,14 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import { InstructionsSection, type InstructionsSectionInjected } from './InstructionsSection.tsx'
 import { registerSettingsNavIcon } from './nav-icon.ts'
 import { en, zh } from './locales.ts'
+import { parseApiResponse } from './editState.ts'
 
 const NS = 'agent-instructions-editor'
 const API_BASE = '/agent-instructions/api'
 
 // ── wire types ─────────────────────────────────────────────────────────────
+
+export type GlobalRootId = 'dsh' | 'agents'
 
 export interface GlobalFileFacts {
   absolutePath: string
@@ -27,6 +30,14 @@ export interface GlobalFileFacts {
   exists: boolean
   bytes?: number
   mtimeMs?: number
+  dedupWith?: string
+  overLimit?: boolean
+  readFailed?: boolean
+  notText?: boolean
+}
+
+export interface GlobalFileSlotView extends GlobalFileFacts {
+  root: GlobalRootId
 }
 
 export interface ProjectEntryView {
@@ -42,8 +53,13 @@ export interface ProjectsView {
   writable: boolean
   revision?: number
   home: string
+  agentsHome: string
   budgetBytes: number
   global: GlobalFileFacts
+  globals: GlobalFileSlotView[]
+  userGlobalBytes: number
+  userGlobalBudgetBytes: number
+  userGlobalOverBudget: boolean
   projects: ProjectEntryView[]
 }
 
@@ -57,6 +73,8 @@ export interface FileSlotView {
   mtimeMs?: number
   dedupWith?: string
   overLimit?: boolean
+  readFailed?: boolean
+  notText?: boolean
 }
 
 export interface ChainDirView {
@@ -72,7 +90,15 @@ export interface ChainView {
   dirs: ChainDirView[]
   totalBytes: number
   budgetBytes: number
+  globals: GlobalFileSlotView[]
   global: { exists: boolean; bytes: number; overLimit?: boolean }
+  userGlobalBytes: number
+  userGlobalBudgetBytes: number
+  userGlobalOverBudget: boolean
+  projectBytes: number
+  projectBudgetBytes: number
+  projectOverBudget: boolean
+  combinedBudgetBytes: number
 }
 
 export interface FileView {
@@ -104,6 +130,7 @@ const ERROR_TEXT: Record<string, string> = {
   'content-type-json-required': '请求被拒绝：写入只接受 JSON。',
   'cross-origin-forbidden': '请求被拒绝：跨源写入。',
   'host-not-allowed': '请求被拒绝：目标主机不是本机回环地址。',
+  'owner-required': '请求被拒绝：只有宿主所有者会话可以访问个性化指令。',
   'body-too-large': '请求体超过上限。',
   'bad-json': '请求体不是合法 JSON。',
   'invalid-name': '非法的文件名。',
@@ -114,27 +141,19 @@ const ERROR_TEXT: Record<string, string> = {
   'unknown-project': '未知项目。',
   'dir-not-editable': '该目录不在可编辑范围内。',
   'file-too-large': '文件超过 1 MiB 上限（加载器同样会跳过它）。',
+  'not-text': '文件包含空字节或无效 UTF-8 编码（加载器会跳过它），请在编辑器外处理。',
   'revision-required': '缺少版本号，请刷新后重试。',
   'unknown-op': '未知操作。',
-}
-
-function errorText(body: { error?: string; message?: string } | null | undefined, fallback: string): string {
-  const message = body?.message
-  if (typeof message === 'string' && message !== '') return message
-  const code = body?.error
-  if (code !== undefined && ERROR_TEXT[code] !== undefined) return ERROR_TEXT[code]
-  return fallback
 }
 
 // ── fetch wrappers ─────────────────────────────────────────────────────────
 
 async function readProjects(): Promise<ProjectsView> {
   const response = await fetch(`${API_BASE}/projects`, { cache: 'no-store' })
-  const body: unknown = await response.json()
-  if (!response.ok || typeof body !== 'object' || body === null || (body as { ok?: boolean }).ok !== true) {
-    throw new Error(errorText(body as { error?: string; message?: string } | null, '项目列表不可用（插件未加载？）'))
-  }
-  return body as unknown as ProjectsView
+  const raw = await response.text()
+  const parsed = parseApiResponse(response.status, response.ok, raw, '项目列表不可用（插件未加载？）', ERROR_TEXT)
+  if (!parsed.ok || parsed.body === null) throw new Error(parsed.errorMessage ?? '项目列表不可用（插件未加载？）')
+  return parsed.body as unknown as ProjectsView
 }
 
 async function writeProjects(write: ProjectsWrite, expectedRevision?: number): Promise<ProjectsWriteResult> {
@@ -145,28 +164,29 @@ async function writeProjects(write: ProjectsWrite, expectedRevision?: number): P
       body: JSON.stringify({ ...write, expectedRevision }),
       cache: 'no-store',
     })
-    const body: unknown = await response.json()
+    const raw = await response.text()
+    const parsed = parseApiResponse(response.status, response.ok, raw, '操作失败', ERROR_TEXT)
     if (response.status === 409) return { ok: false, conflict: true }
-    if (!response.ok || typeof body !== 'object' || body === null || (body as { ok?: boolean }).ok !== true) {
-      return { ok: false, message: errorText(body as { error?: string; message?: string } | null, '操作失败') }
+    if (!parsed.ok || parsed.body === null) {
+      return { ok: false, message: parsed.errorMessage ?? '操作失败' }
     }
-    return { ok: true, view: body as unknown as ProjectsView }
+    return { ok: true, view: parsed.body as unknown as ProjectsView }
   } catch (error) {
-    return { ok: false, message: String(error) }
+    return { ok: false, message: error instanceof Error ? error.message : String(error) }
   }
 }
 
 async function readChain(dir: string): Promise<ChainView> {
   const response = await fetch(`${API_BASE}/chain?dir=${encodeURIComponent(dir)}`, { cache: 'no-store' })
-  const body: unknown = await response.json()
-  if (!response.ok || typeof body !== 'object' || body === null || (body as { ok?: boolean }).ok !== true) {
-    throw new Error(errorText(body as { error?: string; message?: string } | null, '项目链不可用'))
-  }
-  return body as unknown as ChainView
+  const raw = await response.text()
+  const parsed = parseApiResponse(response.status, response.ok, raw, '项目链不可用', ERROR_TEXT)
+  if (!parsed.ok || parsed.body === null) throw new Error(parsed.errorMessage ?? '项目链不可用')
+  return parsed.body as unknown as ChainView
 }
 
 /** Fetch error carrying the API error code so callers can branch on it
- * (e.g. the global editor's file-too-large state) instead of parsing text. */
+ * (e.g. the global editor's file-too-large / not-text states) instead of
+ * parsing text. */
 class ApiError extends Error {
   readonly code: string
   readonly status: number
@@ -178,19 +198,31 @@ class ApiError extends Error {
   }
 }
 
-async function readFile(scope: 'global' | 'project', dir: string | undefined, name: string): Promise<FileView> {
-  const params = new URLSearchParams({ scope, ...(dir !== undefined ? { dir } : {}), name })
+async function readFile(scope: 'global' | 'project', dir: string | undefined, name: string, root?: GlobalRootId): Promise<FileView> {
+  const params = new URLSearchParams({
+    scope,
+    ...(dir !== undefined ? { dir } : {}),
+    ...(root !== undefined ? { root } : {}),
+    name,
+  })
   const response = await fetch(`${API_BASE}/file?${params.toString()}`, { cache: 'no-store' })
-  const body: unknown = await response.json()
-  if (!response.ok || typeof body !== 'object' || body === null || (body as { ok?: boolean }).ok !== true) {
-    const payload = body as { error?: string; message?: string } | null
-    throw new ApiError(payload?.error ?? 'unknown', response.status, errorText(payload, '文件不可读'))
+  const raw = await response.text()
+  const parsed = parseApiResponse(response.status, response.ok, raw, '文件不可读', ERROR_TEXT)
+  if (!parsed.ok || parsed.body === null) {
+    throw new ApiError(parsed.errorCode ?? 'unknown', response.status, parsed.errorMessage ?? '文件不可读')
   }
-  return body as unknown as FileView
+  return parsed.body as unknown as FileView
 }
 
 async function writeFile(
-  write: { scope: 'global' | 'project'; dir?: string; name: string; content: string; expectedMtimeMs?: number | null },
+  write: {
+    scope: 'global' | 'project'
+    root?: GlobalRootId
+    dir?: string
+    name: string
+    content: string
+    expectedMtimeMs?: number | null
+  },
 ): Promise<FileWriteResult> {
   try {
     const response = await fetch(`${API_BASE}/file`, {
@@ -199,18 +231,19 @@ async function writeFile(
       body: JSON.stringify(write),
       cache: 'no-store',
     })
-    const body: unknown = await response.json()
+    const raw = await response.text()
+    const parsed = parseApiResponse(response.status, response.ok, raw, '保存失败', ERROR_TEXT)
     if (response.status === 409) {
-      const payload = body as { exists?: boolean } | null
-      return { ok: false, conflict: true, exists: payload?.exists }
+      const exists = parsed.body?.exists
+      return { ok: false, conflict: true, exists: typeof exists === 'boolean' ? exists : undefined }
     }
-    if (!response.ok || typeof body !== 'object' || body === null || (body as { ok?: boolean }).ok !== true) {
-      return { ok: false, message: errorText(body as { error?: string; message?: string } | null, '保存失败') }
+    if (!parsed.ok || parsed.body === null) {
+      return { ok: false, message: parsed.errorMessage ?? '保存失败' }
     }
-    const payload = body as unknown as { bytes: number; mtimeMs: number }
+    const payload = parsed.body as unknown as { bytes: number; mtimeMs: number }
     return { ok: true, bytes: payload.bytes, mtimeMs: payload.mtimeMs }
   } catch (error) {
-    return { ok: false, message: String(error) }
+    return { ok: false, message: error instanceof Error ? error.message : String(error) }
   }
 }
 

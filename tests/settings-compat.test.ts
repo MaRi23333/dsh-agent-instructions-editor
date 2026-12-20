@@ -9,7 +9,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
-import { mkdtemp, mkdir, realpath, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -17,7 +17,8 @@ import { SettingsForms } from '@deepseek-ai/dsh-settings'
 import { apply, Config, name } from '../src/index.ts'
 
 type JsonObject = Record<string, unknown>
-type Route = (req: IncomingMessage, res: ServerResponse) => Promise<void>
+type AdmittedPeer = { principal?: { kind?: unknown } }
+type Route = (req: IncomingMessage, res: ServerResponse, peer?: AdmittedPeer) => Promise<void>
 
 interface Entry {
   id: string
@@ -35,6 +36,7 @@ interface Harness {
   entry: Entry
   settings: SettingsForms
   routes: Map<string, Route>
+  routeSpecs: Map<string, JsonObject>
 }
 
 const clone = <T>(value: T): T => structuredClone(value)
@@ -71,13 +73,25 @@ function request(
   return { req, res: new CapturedResponse() }
 }
 
-async function invoke(harness: Harness, method: string, body?: JsonObject, headers?: Record<string, string>): Promise<{ status: number; body: JsonObject }> {
-  const route = harness.routes.get('/agent-instructions/api/projects')
-  assert.ok(route, 'apply() must register the projects route')
-  const pair = request('/agent-instructions/api/projects', method, body, headers)
-  await route(pair.req, pair.res as unknown as ServerResponse)
+async function invokePath(
+  harness: Harness,
+  routePath: string,
+  method: string,
+  body?: JsonObject,
+  headers?: Record<string, string>,
+  peer?: AdmittedPeer,
+): Promise<{ status: number; body: JsonObject }> {
+  const pathname = routePath.split('?')[0]
+  const route = harness.routes.get(pathname)
+  assert.ok(route, `apply() must register ${pathname}`)
+  const pair = request(routePath, method, body, headers)
+  await route(pair.req, pair.res as unknown as ServerResponse, peer)
   assert.notEqual(pair.res.statusCode, 0, 'route must send a response')
   return { status: pair.res.statusCode, body: JSON.parse(pair.res.body) as JsonObject }
+}
+
+async function invoke(harness: Harness, method: string, body?: JsonObject, headers?: Record<string, string>): Promise<{ status: number; body: JsonObject }> {
+  return invokePath(harness, '/agent-instructions/api/projects', method, body, headers)
 }
 
 function projectEntries(body: JsonObject): Array<JsonObject> {
@@ -130,10 +144,15 @@ async function createHarness(home: string, initial: Record<string, string>): Pro
   }) as SettingsForms
 
   const routes = new Map<string, Route>()
+  const routeSpecs = new Map<string, JsonObject>()
   const webServer = {
-    register: (spec: { path: string; handler: Route }) => {
+    register: (spec: { path: string; auth?: string; handler: Route }) => {
       routes.set(spec.path, spec.handler)
-      return () => routes.delete(spec.path)
+      routeSpecs.set(spec.path, spec as unknown as JsonObject)
+      return () => {
+        routes.delete(spec.path)
+        routeSpecs.delete(spec.path)
+      }
     },
   }
   const ctx = {
@@ -149,30 +168,47 @@ async function createHarness(home: string, initial: Record<string, string>): Pro
 
   apply(ctx as never, { manualProjects: clone(initial) })
   assert.ok(routes.has('/agent-instructions/api/projects'))
-  return { entry, settings, routes }
+  return { entry, settings, routes, routeSpecs }
 }
 
-async function withFixture(initial: Record<string, string>, callback: (root: string, harness: Harness, dirs: Record<string, string>) => Promise<void>): Promise<void> {
+interface FixtureHomes {
+  dshHome: string
+  agentsHome: string
+}
+
+async function withFixture(
+  initial: Record<string, string>,
+  callback: (root: string, harness: Harness, dirs: Record<string, string>, homes: FixtureHomes) => Promise<void>,
+): Promise<void> {
   const root = await mkdtemp(path.join(os.tmpdir(), 'aie-settings-compat-'))
   const home = path.join(root, 'dsh-home')
+  const agentsHome = path.join(root, 'agents-home')
   const dirs = {
     existing: path.join(root, 'existing-project'),
     other: path.join(root, 'other-project'),
     added: path.join(root, 'added-project'),
   }
   await mkdir(home, { recursive: true })
+  await mkdir(agentsHome, { recursive: true })
   await Promise.all(Object.values(dirs).map((dir) => mkdir(dir, { recursive: true })))
   const previousHome = process.env.DSH_HOME
+  const previousAgentsHome = process.env.DSH_AGENTS_HOME
   process.env.DSH_HOME = home
+  process.env.DSH_AGENTS_HOME = agentsHome
   try {
     const harness = await createHarness(home, initial)
-    await callback(root, harness, dirs)
+    await callback(root, harness, dirs, { dshHome: home, agentsHome })
   } finally {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
+    if (previousAgentsHome === undefined) delete process.env.DSH_AGENTS_HOME
+    else process.env.DSH_AGENTS_HOME = previousAgentsHome
     await rm(root, { recursive: true, force: true })
   }
 }
+
+const API = '/agent-instructions/api'
+const KB = 1024
 
 test('official SettingsForms exposes the volatile manual-project contract and numeric revision', async () => {
   await withFixture({ existing: '' }, async (_root, harness, dirs) => {
@@ -262,5 +298,348 @@ test('apply projects route round-trips manual entries and preserves CAS/security
     const crossOrigin = await invoke(harness, 'POST', { op: 'remove', id: 'existing', expectedRevision: afterRemoveRead.body.revision }, { 'content-type': 'application/json', origin: 'http://127.0.0.1:39124' })
     assert.equal(crossOrigin.status, 403)
     assert.equal(crossOrigin.body.error, 'cross-origin-forbidden')
+  })
+})
+
+// ── DSH 0.3 adaptation: auth policy, dual globals, dual-chain budgets ──────
+
+test('all three API routes explicitly declare auth: required', async () => {
+  await withFixture({}, async (_root, harness) => {
+    for (const routePath of [`${API}/projects`, `${API}/chain`, `${API}/file`]) {
+      const spec = harness.routeSpecs.get(routePath)
+      assert.ok(spec, `${routePath} must be registered`)
+      assert.equal(spec.kind, 'exact')
+      assert.equal(spec.auth, 'required')
+    }
+  })
+})
+
+test('/projects exposes both global roots, independent global budget and dedup metadata', async () => {
+  await withFixture({}, async (_root, harness, _dirs, homes) => {
+    const dshText = '# dsh global'
+    const agentsText = '# agents global'
+    await writeFile(path.join(homes.dshHome, 'AGENTS.md'), dshText, 'utf8')
+    await writeFile(path.join(homes.agentsHome, 'AGENTS.md'), agentsText, 'utf8')
+
+    const initial = await invoke(harness, 'GET')
+    assert.equal(initial.status, 200)
+    assert.equal(initial.body.home, '$DSH_HOME')
+    assert.equal(initial.body.agentsHome, '$DSH_AGENTS_HOME')
+    assert.equal(initial.body.budgetBytes, 65536)
+    const globals = initial.body.globals as JsonObject[]
+    assert.equal(globals.length, 2)
+    assert.deepEqual(globals.map((file) => file.root), ['dsh', 'agents'])
+    assert.equal(globals[0].displayPath, '$DSH_HOME/AGENTS.md')
+    assert.equal(globals[1].displayPath, '$DSH_AGENTS_HOME/AGENTS.md')
+    assert.equal(globals[0].exists, true)
+    assert.equal(globals[1].exists, true)
+    assert.equal(globals[0].dedupWith, undefined)
+    assert.equal(globals[1].dedupWith, undefined)
+    assert.equal(initial.body.userGlobalBytes, Buffer.byteLength(dshText) + Buffer.byteLength(agentsText))
+    assert.equal(initial.body.userGlobalBudgetBytes, 65536)
+    assert.equal(initial.body.userGlobalOverBudget, false)
+    const legacyGlobal = initial.body.global as JsonObject
+    assert.equal(path.resolve(String(legacyGlobal.absolutePath)), path.resolve(homes.dshHome, 'AGENTS.md'))
+    assert.equal(legacyGlobal.displayPath, '$DSH_HOME/AGENTS.md')
+    assert.equal(legacyGlobal.exists, true)
+
+    // Identical trimmed content across roots dedups agents against dsh and
+    // counts the bytes only once.
+    const sameDsh = '  # same global  '
+    const sameAgents = '# same global\n'
+    await writeFile(path.join(homes.dshHome, 'AGENTS.md'), sameDsh, 'utf8')
+    await writeFile(path.join(homes.agentsHome, 'AGENTS.md'), sameAgents, 'utf8')
+    const dedup = await invoke(harness, 'GET')
+    assert.equal(dedup.status, 200)
+    const dedupGlobals = dedup.body.globals as JsonObject[]
+    assert.equal(dedupGlobals[0].dedupWith, undefined)
+    assert.equal(dedupGlobals[1].dedupWith, dedupGlobals[0].displayPath)
+    assert.equal(dedupGlobals[1].dedupWith, '$DSH_HOME/AGENTS.md')
+    assert.equal(dedup.body.userGlobalBytes, Buffer.byteLength(sameDsh))
+    assert.equal(dedup.body.userGlobalOverBudget, false)
+  })
+})
+
+test('/chain reports independent dual-chain budgets and flags only the over-budget chain', async () => {
+  await withFixture({ existing: '' }, async (_root, harness, dirs, homes) => {
+    harness.entry.options.config.manualProjects = { existing: dirs.existing }
+    harness.entry.fiber.config.manualProjects = { existing: dirs.existing }
+    const dirReal = await realpath(dirs.existing)
+    const chainPath = `${API}/chain?dir=${encodeURIComponent(dirReal)}`
+    const dshGlobal = path.join(homes.dshHome, 'AGENTS.md')
+    const projectGlobal = path.join(dirs.existing, 'AGENTS.md')
+
+    // 40 KB global + 40 KB project -> neither chain exceeds its own 64 KB budget.
+    await writeFile(dshGlobal, 'g'.repeat(40 * KB), 'utf8')
+    await writeFile(projectGlobal, 'p'.repeat(40 * KB), 'utf8')
+    const balanced = await invokePath(harness, chainPath, 'GET')
+    assert.equal(balanced.status, 200, JSON.stringify(balanced.body))
+    assert.equal(balanced.body.userGlobalBytes, 40 * KB)
+    assert.equal(balanced.body.projectBytes, 40 * KB)
+    assert.equal(balanced.body.userGlobalBudgetBytes, 65536)
+    assert.equal(balanced.body.projectBudgetBytes, 65536)
+    assert.equal(balanced.body.userGlobalOverBudget, false)
+    assert.equal(balanced.body.projectOverBudget, false)
+    assert.equal(balanced.body.combinedBudgetBytes, 131072)
+    assert.equal(balanced.body.totalBytes, 80 * KB)
+    assert.equal(balanced.body.budgetBytes, 65536)
+    assert.equal((balanced.body.globals as JsonObject[]).length, 2)
+    const globalFacts = balanced.body.global as JsonObject
+    assert.equal(globalFacts.exists, true)
+    assert.equal(globalFacts.bytes, 40 * KB)
+    assert.equal(globalFacts.overLimit, false)
+
+    // 70 KB global + 10 KB project -> only the global chain is over budget.
+    await writeFile(dshGlobal, 'g'.repeat(70 * KB), 'utf8')
+    await writeFile(projectGlobal, 'p'.repeat(10 * KB), 'utf8')
+    const globalOver = await invokePath(harness, chainPath, 'GET')
+    assert.equal(globalOver.status, 200, JSON.stringify(globalOver.body))
+    assert.equal(globalOver.body.userGlobalBytes, 70 * KB)
+    assert.equal(globalOver.body.projectBytes, 10 * KB)
+    assert.equal(globalOver.body.userGlobalOverBudget, true)
+    assert.equal(globalOver.body.projectOverBudget, false)
+    assert.equal(globalOver.body.totalBytes, 80 * KB)
+
+    // 10 KB global + 70 KB project -> only the project chain is over budget.
+    await writeFile(dshGlobal, 'g'.repeat(10 * KB), 'utf8')
+    await writeFile(projectGlobal, 'p'.repeat(70 * KB), 'utf8')
+    const projectOver = await invokePath(harness, chainPath, 'GET')
+    assert.equal(projectOver.status, 200, JSON.stringify(projectOver.body))
+    assert.equal(projectOver.body.userGlobalBytes, 10 * KB)
+    assert.equal(projectOver.body.projectBytes, 70 * KB)
+    assert.equal(projectOver.body.userGlobalOverBudget, false)
+    assert.equal(projectOver.body.projectOverBudget, true)
+    assert.equal(projectOver.body.totalBytes, 80 * KB)
+  })
+})
+
+test('/file reads and writes both global roots independently with an mtime conflict fence', async () => {
+  await withFixture({}, async (_root, harness, _dirs, homes) => {
+    const filePath = `${API}/file`
+    const dshUrl = `${filePath}?${new URLSearchParams({ scope: 'global', name: 'AGENTS.md' })}`
+    const agentsUrl = `${filePath}?${new URLSearchParams({ scope: 'global', root: 'agents', name: 'AGENTS.md' })}`
+
+    // Absent initially; default root is dsh.
+    const absentDsh = await invokePath(harness, dshUrl, 'GET')
+    assert.equal(absentDsh.status, 200)
+    assert.equal(absentDsh.body.exists, false)
+    assert.equal(absentDsh.body.displayPath, '$DSH_HOME/AGENTS.md')
+    const absentAgents = await invokePath(harness, agentsUrl, 'GET')
+    assert.equal(absentAgents.status, 200)
+    assert.equal(absentAgents.body.exists, false)
+    assert.equal(absentAgents.body.displayPath, '$DSH_AGENTS_HOME/AGENTS.md')
+
+    // Create agents-global only; dsh-global stays absent.
+    const wroteAgents = await invokePath(harness, filePath, 'POST', {
+      scope: 'global', root: 'agents', name: 'AGENTS.md', content: '# agents only', expectedMtimeMs: null,
+    }, { 'content-type': 'application/json' })
+    assert.equal(wroteAgents.status, 200, JSON.stringify(wroteAgents.body))
+    assert.equal(wroteAgents.body.displayPath, '$DSH_AGENTS_HOME/AGENTS.md')
+    assert.equal(await readFile(path.join(homes.agentsHome, 'AGENTS.md'), 'utf8'), '# agents only')
+    await assert.rejects(readFile(path.join(homes.dshHome, 'AGENTS.md'), 'utf8'))
+
+    // Create dsh-global independently.
+    const wroteDsh = await invokePath(harness, filePath, 'POST', {
+      scope: 'global', root: 'dsh', name: 'AGENTS.md', content: '# dsh only', expectedMtimeMs: null,
+    }, { 'content-type': 'application/json' })
+    assert.equal(wroteDsh.status, 200, JSON.stringify(wroteDsh.body))
+    assert.equal(wroteDsh.body.displayPath, '$DSH_HOME/AGENTS.md')
+    assert.equal(await readFile(path.join(homes.dshHome, 'AGENTS.md'), 'utf8'), '# dsh only')
+    assert.equal(await readFile(path.join(homes.agentsHome, 'AGENTS.md'), 'utf8'), '# agents only')
+
+    const agentsRead = await invokePath(harness, agentsUrl, 'GET')
+    assert.equal(agentsRead.status, 200)
+    assert.equal(agentsRead.body.content, '# agents only')
+    const agentsMtime = agentsRead.body.mtimeMs as number
+    assert.equal(typeof agentsMtime, 'number')
+
+    // Stale mtime conflicts (409) without touching either file.
+    const conflict = await invokePath(harness, filePath, 'POST', {
+      scope: 'global', root: 'agents', name: 'AGENTS.md', content: '# stale', expectedMtimeMs: agentsMtime - 5000,
+    }, { 'content-type': 'application/json' })
+    assert.equal(conflict.status, 409)
+    assert.equal(conflict.body.error, 'conflict')
+    assert.equal(await readFile(path.join(homes.agentsHome, 'AGENTS.md'), 'utf8'), '# agents only')
+
+    // Fresh mtime succeeds on agents only.
+    const updated = await invokePath(harness, filePath, 'POST', {
+      scope: 'global', root: 'agents', name: 'AGENTS.md', content: '# agents updated', expectedMtimeMs: agentsMtime,
+    }, { 'content-type': 'application/json' })
+    assert.equal(updated.status, 200, JSON.stringify(updated.body))
+    assert.equal(await readFile(path.join(homes.agentsHome, 'AGENTS.md'), 'utf8'), '# agents updated')
+    assert.equal(await readFile(path.join(homes.dshHome, 'AGENTS.md'), 'utf8'), '# dsh only')
+
+    const dshDefault = await invokePath(harness, dshUrl, 'GET')
+    assert.equal(dshDefault.status, 200)
+    assert.equal(dshDefault.body.content, '# dsh only')
+    const dshExplicit = await invokePath(harness, `${filePath}?${new URLSearchParams({ scope: 'global', root: 'dsh', name: 'AGENTS.md' })}`, 'GET')
+    assert.equal(dshExplicit.status, 200)
+    assert.equal(dshExplicit.body.content, '# dsh only')
+  })
+})
+
+test('/file global scope rejects invalid root, dir, non-editable names and project-scope root', async () => {
+  await withFixture({}, async (_root, harness) => {
+    const filePath = `${API}/file`
+    const getCases: Record<string, string>[] = [
+      { scope: 'global', name: 'AGENTS.md', root: 'foo' },
+      { scope: 'global', name: 'AGENTS.md', root: 'CLAUDE' },
+      { scope: 'global', name: 'AGENTS.md', dir: '/tmp' },
+      { scope: 'global', name: 'CLAUDE.md' },
+      { scope: 'global', name: '../AGENTS.md' },
+      { scope: 'global', name: 'foo.md' },
+      { scope: 'project', name: 'AGENTS.md', dir: '/tmp', root: 'agents' },
+    ]
+    for (const params of getCases) {
+      const res = await invokePath(harness, `${filePath}?${new URLSearchParams(params).toString()}`, 'GET')
+      assert.equal(res.status, 400, `${JSON.stringify(params)} -> ${JSON.stringify(res.body)}`)
+    }
+    const postCases: JsonObject[] = [
+      { scope: 'global', name: 'AGENTS.md', root: 'foo', content: 'x', expectedMtimeMs: null },
+      { scope: 'global', name: 'AGENTS.md', dir: '/tmp', content: 'x', expectedMtimeMs: null },
+      { scope: 'global', name: 'CLAUDE.md', content: 'x', expectedMtimeMs: null },
+      { scope: 'global', name: '../AGENTS.md', content: 'x', expectedMtimeMs: null },
+      { scope: 'global', name: 'foo.md', content: 'x', expectedMtimeMs: null },
+      { scope: 'project', name: 'AGENTS.md', dir: '/tmp', root: 'dsh', content: 'x', expectedMtimeMs: null },
+    ]
+    for (const body of postCases) {
+      const res = await invokePath(harness, filePath, 'POST', body, { 'content-type': 'application/json' })
+      assert.equal(res.status, 400, `${JSON.stringify(body)} -> ${JSON.stringify(res.body)}`)
+    }
+  })
+})
+
+test('/file returns 400 not-text for NUL-byte and invalid-UTF-8 files', async () => {
+  await withFixture({ existing: '' }, async (_root, harness, dirs, homes) => {
+    harness.entry.options.config.manualProjects = { existing: dirs.existing }
+    harness.entry.fiber.config.manualProjects = { existing: dirs.existing }
+    const filePath = `${API}/file`
+
+    await writeFile(path.join(homes.dshHome, 'AGENTS.md'), Buffer.from([0x23, 0x20, 0x00, 0x6e, 0x75, 0x6c]))
+    const nul = await invokePath(harness, `${filePath}?${new URLSearchParams({ scope: 'global', root: 'dsh', name: 'AGENTS.md' })}`, 'GET')
+    assert.equal(nul.status, 400)
+    assert.equal(nul.body.error, 'not-text')
+    assert.match(String(nul.body.message), /UTF-8/)
+
+    await writeFile(path.join(homes.agentsHome, 'AGENTS.md'), Buffer.from([0xc3, 0x28]))
+    const invalid = await invokePath(harness, `${filePath}?${new URLSearchParams({ scope: 'global', root: 'agents', name: 'AGENTS.md' })}`, 'GET')
+    assert.equal(invalid.status, 400)
+    assert.equal(invalid.body.error, 'not-text')
+
+    const dirReal = await realpath(dirs.existing)
+    await writeFile(path.join(dirs.existing, 'AGENTS.md'), Buffer.from([0x23, 0x20, 0x00, 0x70]))
+    const project = await invokePath(harness, `${filePath}?${new URLSearchParams({ scope: 'project', dir: dirReal, name: 'AGENTS.md' })}`, 'GET')
+    assert.equal(project.status, 400)
+    assert.equal(project.body.error, 'not-text')
+  })
+})
+
+test('/file POST rejects NUL-byte content as not-text and writes nothing to disk', async () => {
+  await withFixture({ existing: '' }, async (_root, harness, dirs, homes) => {
+    harness.entry.options.config.manualProjects = { existing: dirs.existing }
+    harness.entry.fiber.config.manualProjects = { existing: dirs.existing }
+    const filePath = `${API}/file`
+    const dirReal = await realpath(dirs.existing)
+    const globalTarget = path.join(homes.dshHome, 'AGENTS.md')
+    const projectTarget = path.join(dirs.existing, 'AGENTS.md')
+
+    const globalRejected = await invokePath(harness, filePath, 'POST', {
+      scope: 'global', root: 'dsh', name: 'AGENTS.md', content: '# bad\0global', expectedMtimeMs: null,
+    }, { 'content-type': 'application/json' })
+    assert.equal(globalRejected.status, 400)
+    assert.equal(globalRejected.body.error, 'not-text')
+    assert.equal(globalRejected.body.message, '内容包含空字节，无法作为文本指令文件写入。')
+    await assert.rejects(readFile(globalTarget, 'utf8'))
+
+    const projectRejected = await invokePath(harness, filePath, 'POST', {
+      scope: 'project', dir: dirReal, name: 'AGENTS.md', content: '# bad\0project', expectedMtimeMs: null,
+    }, { 'content-type': 'application/json' })
+    assert.equal(projectRejected.status, 400)
+    assert.equal(projectRejected.body.error, 'not-text')
+    await assert.rejects(readFile(projectTarget, 'utf8'))
+
+    // Existing content must remain untouched when a NUL write is refused.
+    await writeFile(globalTarget, '# original', 'utf8')
+    const readBack = await invokePath(harness, `${filePath}?${new URLSearchParams({ scope: 'global', root: 'dsh', name: 'AGENTS.md' })}`, 'GET')
+    const overwriteRejected = await invokePath(harness, filePath, 'POST', {
+      scope: 'global', root: 'dsh', name: 'AGENTS.md', content: '\0', expectedMtimeMs: readBack.body.mtimeMs,
+    }, { 'content-type': 'application/json' })
+    assert.equal(overwriteRejected.status, 400)
+    assert.equal(overwriteRejected.body.error, 'not-text')
+    assert.equal(await readFile(globalTarget, 'utf8'), '# original')
+  })
+})
+
+test('/file POST refuses to overwrite an existing NUL-byte global AGENTS.md even with a matching mtime', async () => {
+  await withFixture({}, async (_root, harness, _dirs, homes) => {
+    const filePath = `${API}/file`
+    const globalTarget = path.join(homes.dshHome, 'AGENTS.md')
+    const original = Buffer.from([0x23, 0, 0x61])
+    await writeFile(globalTarget, original)
+    const exactMtime = (await stat(globalTarget)).mtimeMs
+
+    const rejected = await invokePath(harness, filePath, 'POST', {
+      scope: 'global', root: 'dsh', name: 'AGENTS.md', content: '# clean overwrite', expectedMtimeMs: exactMtime,
+    }, { 'content-type': 'application/json' })
+    assert.equal(rejected.status, 400, JSON.stringify(rejected.body))
+    assert.equal(rejected.body.error, 'not-text')
+    assert.deepEqual(await readFile(globalTarget), original, 'binary file bytes must be completely unchanged')
+  })
+})
+
+test('/file POST refuses to overwrite an existing invalid-UTF-8 project AGENTS.md even with a matching mtime', async () => {
+  await withFixture({ existing: '' }, async (_root, harness, dirs) => {
+    harness.entry.options.config.manualProjects = { existing: dirs.existing }
+    harness.entry.fiber.config.manualProjects = { existing: dirs.existing }
+    const filePath = `${API}/file`
+    const dirReal = await realpath(dirs.existing)
+    const projectTarget = path.join(dirs.existing, 'AGENTS.md')
+    const original = Buffer.from([0xff, 0xfe, 0x23])
+    await writeFile(projectTarget, original)
+    const exactMtime = (await stat(projectTarget)).mtimeMs
+
+    const rejected = await invokePath(harness, filePath, 'POST', {
+      scope: 'project', dir: dirReal, name: 'AGENTS.md', content: '# clean overwrite', expectedMtimeMs: exactMtime,
+    }, { 'content-type': 'application/json' })
+    assert.equal(rejected.status, 400, JSON.stringify(rejected.body))
+    assert.equal(rejected.body.error, 'not-text')
+    assert.deepEqual(await readFile(projectTarget), original, 'invalid-UTF-8 file bytes must be completely unchanged')
+  })
+})
+
+// ── explicit owner peer guard (DSH 0.3 WebServer third argument) ───────────
+
+test('all three routes accept owner and legacy undefined peers but reject non-owner peers with 403 owner-required', async () => {
+  await withFixture({ existing: '' }, async (_root, harness, dirs) => {
+    harness.entry.options.config.manualProjects = { existing: dirs.existing }
+    harness.entry.fiber.config.manualProjects = { existing: dirs.existing }
+    const dirReal = await realpath(dirs.existing)
+    const routes: Array<{ path: string; method: string }> = [
+      { path: `${API}/projects`, method: 'GET' },
+      { path: `${API}/chain?dir=${encodeURIComponent(dirReal)}`, method: 'GET' },
+      { path: `${API}/file?${new URLSearchParams({ scope: 'global', root: 'dsh', name: 'AGENTS.md' })}`, method: 'GET' },
+    ]
+    const rejectedPeers: AdmittedPeer[] = [
+      { principal: { kind: 'guest' } },
+      { principal: {} },
+      {},
+    ]
+    const allowedPeers: Array<AdmittedPeer | undefined> = [
+      { principal: { kind: 'owner' } },
+      undefined,
+    ]
+
+    for (const { path: routePath, method } of routes) {
+      const label = routePath.split('?')[0]
+      for (const peer of allowedPeers) {
+        const allowed = await invokePath(harness, routePath, method, undefined, undefined, peer)
+        assert.equal(allowed.status, 200, `${label} peer=${JSON.stringify(peer)} -> ${JSON.stringify(allowed.body)}`)
+      }
+      for (const peer of rejectedPeers) {
+        const rejected = await invokePath(harness, routePath, method, undefined, undefined, peer)
+        assert.equal(rejected.status, 403, `${label} peer=${JSON.stringify(peer)} -> ${JSON.stringify(rejected.body)}`)
+        assert.equal(rejected.body.error, 'owner-required')
+      }
+    }
   })
 })

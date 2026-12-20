@@ -7,8 +7,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { ChainView, FileSlotView, FileWriteResult, ProjectsView } from './index.tsx'
-import { chainResultMayLand, classifyGlobalRead, mergeFreshContent, mergeSaveSuccess, responseIsCurrent } from './editState.ts'
+import type { ChainView, FileSlotView, FileWriteResult, GlobalRootId, ProjectsView } from './index.tsx'
+import { chainResultMayLand, classifyGlobalRead, mergeFreshContent, mergeSaveSuccess, projectsResultMayLand, responseIsCurrent } from './editState.ts'
 import type { GlobalReadState } from './editState.ts'
 import { SectionIcon } from './icon.tsx'
 
@@ -19,7 +19,12 @@ export interface InstructionsSectionInjected {
     expectedRevision?: number,
   ) => Promise<{ ok: true; view: ProjectsView } | { ok: false; conflict?: boolean; message?: string }>
   readChain: (dir: string) => Promise<ChainView>
-  readFile: (scope: 'global' | 'project', dir: string | undefined, name: string) => Promise<{
+  readFile: (
+    scope: 'global' | 'project',
+    dir: string | undefined,
+    name: string,
+    root?: GlobalRootId,
+  ) => Promise<{
     exists: boolean
     displayPath: string
     content: string
@@ -28,6 +33,7 @@ export interface InstructionsSectionInjected {
   }>
   writeFile: (write: {
     scope: 'global' | 'project'
+    root?: GlobalRootId
     dir?: string
     name: string
     content: string
@@ -144,6 +150,11 @@ const S = {
     borderStyle: 'dashed',
     opacity: 0.7,
   } as React.CSSProperties,
+  chipActive: {
+    borderColor: 'rgba(59,130,246,0.9)',
+    boxShadow: '0 0 0 1px rgba(59,130,246,0.45) inset',
+    fontWeight: 600,
+  } as React.CSSProperties,
   barOuter: {
     height: 6,
     borderRadius: 3,
@@ -208,6 +219,7 @@ function byteColor(ratio: number): string {
 // ── component ───────────────────────────────────────────────────────────────
 
 interface GlobalEditor {
+  root: GlobalRootId
   displayPath: string
   exists: boolean
   content: string
@@ -219,6 +231,13 @@ interface GlobalEditor {
   readFailed?: GlobalReadState
   readErrorMessage?: string
 }
+
+const GLOBAL_ROOT_ORDER: readonly GlobalRootId[] = ['dsh', 'agents']
+const DEFAULT_GLOBAL_DISPLAY: Record<GlobalRootId, string> = {
+  dsh: '~/.dsh/AGENTS.md',
+  agents: '~/.agents/AGENTS.md',
+}
+const DEFAULT_BUDGET_BYTES = 65536
 
 interface EditingState {
   dir: string
@@ -244,7 +263,8 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
   const [chain, setChain] = useState<ChainView | null>(null)
   const [manualDir, setManualDir] = useState('')
   const [flash, setFlash] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
-  const [global_, setGlobal] = useState<GlobalEditor | null>(null)
+  const [globalEditors, setGlobalEditors] = useState<Record<GlobalRootId, GlobalEditor | null>>({ dsh: null, agents: null })
+  const [activeGlobalRoot, setActiveGlobalRoot] = useState<GlobalRootId>('dsh')
   const [editing, setEditing] = useState<EditingState | null>(null)
   const busyRef = useRef(false)
   const editingBusyRef = useRef(false)
@@ -256,16 +276,31 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
   // Same discipline for the chain/budget view (AIE-BUDGET-003 r3): only the
   // newest loadChain response may land.
   const chainReqRef = useRef(0)
+  // Request generation for `/projects`: a slow earlier response must never
+  // overwrite fresher global budget/dedup facts, and a direct mutation
+  // response bumps it so in-flight reads cannot roll the mutated view back.
+  const projectsReqRef = useRef(0)
   // Latest selection, mirrored for async completions: an async callback must
   // refresh the project selected *now*, not the one captured when the
   // request was issued (AIE-BUDGET-003 r3 — stale closure).
-  const selectionRef = useRef({ open: false, selectedDir: null as string | null })
+  const selectionRef = useRef({ open, selectedDir })
   useEffect(() => {
     selectionRef.current = { open, selectedDir }
   }, [open, selectedDir])
-  // Latest global draft as typed; lets the post-save flash report honestly
-  // when the user kept typing while the request was in flight (AIE-UI-001).
-  const globalDraftRef = useRef('')
+  // Keep the async-completion mirror in sync synchronously whenever the
+  // selected project changes, so a loadProjects(true) issued right after a
+  // switch never reads the pre-switch value from a stale render closure.
+  const setSelectedDirSynced = (next: string | null): void => {
+    selectionRef.current = { ...selectionRef.current, selectedDir: next }
+    setSelectedDir(next)
+  }
+  // Latest draft per global root as typed; lets the post-save flash report
+  // honestly when the user kept typing while the request was in flight
+  // (AIE-UI-001). Independent per root so switching roots never mixes drafts.
+  const globalDraftRefs = useRef<Record<GlobalRootId, string>>({ dsh: '', agents: '' })
+  // Per-root request generations (AIE-UI-002): a late global read response
+  // may only land while it is still the newest request issued for that root.
+  const globalReqRefs = useRef<Record<GlobalRootId, number>>({ dsh: 0, agents: 0 })
 
   const say = (kind: 'ok' | 'error', text: string): void => { setFlash({ kind, text }) }
 
@@ -286,61 +321,99 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
     if (current.open && current.selectedDir !== null) void loadChain(current.selectedDir)
   }
 
-  const loadGlobal = async (): Promise<void> => {
+  const globalDisplayFallback = (root: GlobalRootId): string => {
+    const fromProjects = projects?.globals?.find((file) => file.root === root)?.displayPath
+    return fromProjects ?? DEFAULT_GLOBAL_DISPLAY[root]
+  }
+
+  const loadGlobal = async (root: GlobalRootId, options?: { syncSummary?: boolean }): Promise<void> => {
+    const request = ++globalReqRefs.current[root]
+    const syncSummary = options?.syncSummary !== false
     try {
-      const file = await readFile('global', undefined, 'AGENTS.md')
-      if (!aliveRef.current) return
-      globalDraftRef.current = file.content
-      setGlobal({
-        displayPath: file.displayPath,
-        exists: file.exists,
-        content: file.content,
-        draft: file.content,
-        mtimeMs: file.exists && file.mtimeMs !== undefined ? file.mtimeMs : null,
-        bytes: file.bytes,
-        conflict: false,
-        readFailed: undefined,
-        readErrorMessage: undefined,
-      })
-      refreshBudget()
+      const file = await readFile('global', undefined, 'AGENTS.md', root)
+      if (!aliveRef.current || globalReqRefs.current[root] !== request) return
+      globalDraftRefs.current[root] = file.content
+      setGlobalEditors((previous) => ({
+        ...previous,
+        [root]: {
+          root,
+          displayPath: file.displayPath,
+          exists: file.exists,
+          content: file.content,
+          draft: file.content,
+          mtimeMs: file.exists && file.mtimeMs !== undefined ? file.mtimeMs : null,
+          bytes: file.bytes,
+          conflict: false,
+          readFailed: undefined,
+          readErrorMessage: undefined,
+        },
+      }))
+      // Reloads (conflict, retry, user-triggered) must refresh BOTH the
+      // chain budget and the `/projects` summary: the global budget meter,
+      // over-budget banner and chip facts prefer `/projects`, so refreshing
+      // only `/chain` would leave 40 KB facts stuck beside a 70 KB body even
+      // while the project section is collapsed.
+      if (syncSummary) {
+        void loadProjects(true)
+        refreshBudget()
+      }
     } catch (error) {
       // AIE-BUDGET-003: a failed read is a distinct editor state — most
-      // importantly `file-too-large`, where the over-limit fact stands even
-      // though no body was read (the loader skips such files anyway).
-      if (!aliveRef.current) return
+      // importantly `file-too-large` and `not-text`, where the skip fact
+      // stands even though no body was read (the loader skips such files).
+      if (!aliveRef.current || globalReqRefs.current[root] !== request) return
       const code = error instanceof Error ? (error as { code?: string }).code : undefined
       const readState = classifyGlobalRead(code)
-      setGlobal({
-        displayPath: '~/.dsh/AGENTS.md',
-        exists: readState === 'too-large',
-        content: '',
-        draft: '',
-        mtimeMs: null,
-        bytes: 0,
-        conflict: false,
-        readFailed: readState,
-        readErrorMessage: String(error),
-      })
+      setGlobalEditors((previous) => ({
+        ...previous,
+        [root]: {
+          root,
+          displayPath: globalDisplayFallback(root),
+          exists: readState === 'too-large' || readState === 'not-text',
+          content: '',
+          draft: '',
+          mtimeMs: null,
+          bytes: 0,
+          conflict: false,
+          readFailed: readState,
+          readErrorMessage: error instanceof Error ? error.message : String(error),
+        },
+      }))
+      // A skipped-but-present global file still affects budget/chip facts
+      // (e.g. after a conflict reload); refresh both views.
+      if (syncSummary && (readState === 'too-large' || readState === 'not-text')) {
+        void loadProjects(true)
+        refreshBudget()
+      }
     }
   }
 
   const loadProjects = async (keepSelection: boolean): Promise<void> => {
+    const request = ++projectsReqRef.current
     try {
       const view = await readProjects()
-      if (!aliveRef.current) return
+      if (!projectsResultMayLand({
+        alive: aliveRef.current,
+        requestIsNewest: responseIsCurrent(projectsReqRef.current, request),
+      })) return
       setProjects(view)
       setLoadError(null)
       const usable = view.projects.filter((entry) => !entry.missing)
-      const currentStillUsable = keepSelection && selectedDir !== null
-        && usable.some((entry) => (entry.realpath ?? entry.dir) === selectedDir)
+      const currentSelected = selectionRef.current.selectedDir
+      const currentStillUsable = keepSelection && currentSelected !== null
+        && usable.some((entry) => (entry.realpath ?? entry.dir) === currentSelected)
       if (!currentStillUsable) {
         const first = usable[0]?.realpath ?? usable[0]?.dir ?? null
-        setSelectedDir(first)
+        setSelectedDirSynced(first)
         if (first !== null) window.localStorage.setItem(SELECTED_KEY, first)
         else window.localStorage.removeItem(SELECTED_KEY)
       }
     } catch (error) {
-      if (aliveRef.current) setLoadError(String(error))
+      if (!projectsResultMayLand({
+        alive: aliveRef.current,
+        requestIsNewest: responseIsCurrent(projectsReqRef.current, request),
+      })) return
+      setLoadError(String(error))
     }
   }
 
@@ -379,7 +452,11 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
 
   useEffect(() => {
     void loadProjects(false)
-    void loadGlobal()
+    // The mount already issues one `/projects` read; keep the two initial
+    // global loads from duplicating it. Every later reload (conflict reload,
+    // retry) uses the default syncSummary: true.
+    void loadGlobal('dsh', { syncSummary: false })
+    void loadGlobal('agents', { syncSummary: false })
     const off = subscribeRefresh(() => {
       if (busyRef.current || editingBusyRef.current) {
         pendingRefreshRef.current = true
@@ -411,39 +488,62 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
 
   // ── global editor actions ─────────────────────────────────────────────
   const saveGlobal = async (force: boolean): Promise<void> => {
-    if (global_ === null || busyRef.current) return
+    const savedRoot = activeGlobalRoot
+    const current = globalEditors[savedRoot]
+    if (current === null || busyRef.current) return
     busyRef.current = true
+    // AIE-UI-002: a global save result lands only while no newer read/reload
+    // was issued for this root.
+    const requestAtSave = globalReqRefs.current[savedRoot]
     try {
-      let mtimeMs = global_.mtimeMs
+      let mtimeMs = current.mtimeMs
       if (force) {
-        const fresh = await readFile('global', undefined, 'AGENTS.md')
+        const fresh = await readFile('global', undefined, 'AGENTS.md', savedRoot)
         mtimeMs = fresh.exists && fresh.mtimeMs !== undefined ? fresh.mtimeMs : null
       }
       // AIE-UI-001: send this exact snapshot; the success handler commits
       // only it, so input typed during the flight stays dirty.
-      const snapshot = global_.draft
+      const snapshot = current.draft
       const result = await writeFile({
         scope: 'global',
+        root: savedRoot,
         name: 'AGENTS.md',
         content: snapshot,
         expectedMtimeMs: mtimeMs,
       })
       if (!aliveRef.current) return
+      const stillCurrent = globalReqRefs.current[savedRoot] === requestAtSave
       if (result.ok) {
-        setGlobal((previous) => previous === null ? previous : {
-          ...mergeSaveSuccess(previous, snapshot, result),
-          bytes: result.bytes,
-        })
+        if (stillCurrent) {
+          setGlobalEditors((previous) => {
+            const target = previous[savedRoot]
+            if (target === null) return previous
+            return {
+              ...previous,
+              [savedRoot]: { ...mergeSaveSuccess(target, snapshot, result), bytes: result.bytes },
+            }
+          })
+        }
+        // Refresh /projects so dedup badges & userGlobalBytes update immediately.
+        await loadProjects(true)
         refreshBudget()
-        const diverged = globalDraftRef.current !== snapshot
+        const diverged = globalDraftRefs.current[savedRoot] !== snapshot
         showFlash({ kind: 'ok', text: diverged
           ? '已保存，但保存期间你又有新的输入尚未写入磁盘——请再次保存。'
-          : '全局指令已保存。新会话保证生效；已开启的会话会在下一次文件操作后自动同步。' })
+          : '全局指令已保存。新会话保证生效；已开启的会话会在下一次成功的 read/write/edit 工具操作或会话恢复后同步。' })
       } else if (result.conflict) {
-        setGlobal((previous) => previous === null ? previous : { ...previous, conflict: true })
+        if (stillCurrent) {
+          setGlobalEditors((previous) => {
+            const target = previous[savedRoot]
+            if (target === null) return previous
+            return { ...previous, [savedRoot]: { ...target, conflict: true } }
+          })
+        }
       } else {
         say('error', result.message ?? '保存失败')
       }
+    } catch (error) {
+      if (aliveRef.current) say('error', error instanceof Error ? error.message : String(error))
     } finally {
       busyRef.current = false
       flushPendingRefresh()
@@ -463,13 +563,16 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
       const result = await writeProjects({ op: 'add', dir: trimmed }, projects.revision)
       if (!aliveRef.current) return
       if (result.ok) {
+        // Invalidate any earlier in-flight `/projects` read so it cannot
+        // roll back the freshly mutated view.
+        ++projectsReqRef.current
         setProjects(result.view)
         setManualDir('')
         const added = result.view.projects.find((entry) => entry.source === 'manual'
           && (entry.realpath ?? entry.dir).toLowerCase() === trimmed.toLowerCase())
         const target = added?.realpath ?? added?.dir
         if (target !== undefined) {
-          setSelectedDir(target)
+          setSelectedDirSynced(target)
           window.localStorage.setItem(SELECTED_KEY, target)
           setOpen(true)
           window.localStorage.setItem(OPEN_KEY, '1')
@@ -495,6 +598,9 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
       const result = await writeProjects({ op: 'remove', id }, projects.revision)
       if (!aliveRef.current) return
       if (result.ok) {
+        // Invalidate any earlier in-flight `/projects` read so it cannot
+        // roll back the freshly mutated view.
+        ++projectsReqRef.current
         setProjects(result.view)
         showFlash({ kind: 'ok', text: '已移除。' })
       } else if (result.conflict) {
@@ -529,7 +635,7 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
         conflict: false,
       })
     } catch (error) {
-      say('error', String(error))
+      say('error', error instanceof Error ? error.message : String(error))
     }
   }
 
@@ -566,7 +672,7 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
         // click-time `selectedDir` closure would re-read the OLD project if
         // the user switched while the save was in flight.
         refreshBudget()
-        showFlash({ kind: 'ok', text: `已保存 ${editing.displayPath}。新会话保证生效；已开启的会话会在下一次文件操作后自动同步。` })
+        showFlash({ kind: 'ok', text: `已保存 ${editing.displayPath}。新会话保证生效；已开启的会话会在下一次成功的 read/write/edit 工具操作或会话恢复后同步。` })
       } else if (result.conflict) {
         setEditing((previous) => {
           if (previous === null) return previous
@@ -576,6 +682,8 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
       } else {
         say('error', result.message ?? '保存失败')
       }
+    } catch (error) {
+      if (aliveRef.current) say('error', error instanceof Error ? error.message : String(error))
     } finally {
       editingBusyRef.current = false
       flushPendingRefresh()
@@ -592,20 +700,79 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
       const fresh = await readFile('project', requested.dir, requested.name)
       if (!aliveRef.current || request !== editingReqRef.current) return
       setEditing((previous) => previous === null ? null : mergeFreshContent(previous, requested, { dir: previous.dir, name: previous.name }, fresh))
+      // The project chain budget, over-budget alert, file-size chips and
+      // same-directory dedup badges all come from `/chain`; refresh them so a
+      // conflict reload after external growth is reflected immediately.
+      refreshBudget()
     } catch (error) {
-      say('error', String(error))
+      if (!aliveRef.current || request !== editingReqRef.current) return
+      const code = error instanceof Error ? (error as { code?: string }).code : undefined
+      // The chip must immediately reflect a file that became over-limit or
+      // non-text on disk even though no body could be loaded.
+      if (code === 'file-too-large' || code === 'not-text') refreshBudget()
+      say('error', error instanceof Error ? error.message : String(error))
     }
   }
 
   // ── render ────────────────────────────────────────────────────────────
-  // AIE-BUDGET-003: the host already folds the loader-relevant share of the
-  // global file into chain.totalBytes (skipping it when over 1 MiB) — the
-  // client must not add it a second time.
-  const totalBytes = chain?.totalBytes ?? 0
-  const budgetBytes = chain?.budgetBytes ?? projects?.budgetBytes ?? 65536
-  const ratio = budgetBytes > 0 ? totalBytes / budgetBytes : 0
+  // Dual-chain budgets: the global card uses the user-global chain's own
+  // source-file estimate and budget, and the project card uses the project
+  // chain's own figures — neither chain borrows the other's budget.
+  const userGlobalBytes = projects?.userGlobalBytes ?? chain?.userGlobalBytes ?? 0
+  const userGlobalBudgetBytes = projects?.userGlobalBudgetBytes ?? chain?.userGlobalBudgetBytes ?? DEFAULT_BUDGET_BYTES
+  const userGlobalOverBudget = projects?.userGlobalOverBudget ?? chain?.userGlobalOverBudget ?? (userGlobalBytes > userGlobalBudgetBytes)
+  const globalRatio = userGlobalBudgetBytes > 0 ? userGlobalBytes / userGlobalBudgetBytes : 0
+  const projectBytes = chain?.projectBytes ?? 0
+  const projectBudgetBytes = chain?.projectBudgetBytes ?? projects?.budgetBytes ?? chain?.budgetBytes ?? DEFAULT_BUDGET_BYTES
+  const projectRatio = projectBudgetBytes > 0 ? projectBytes / projectBudgetBytes : 0
+  const projectOverBudget = chain?.projectOverBudget ?? false
   const usableProjects = (projects?.projects ?? []).filter((entry) => !entry.missing)
   const selectedEntry = usableProjects.find((entry) => (entry.realpath ?? entry.dir) === selectedDir)
+  const activeGlobal = globalEditors[activeGlobalRoot]
+  const activeGlobalFacts = projects?.globals?.find((file) => file.root === activeGlobalRoot)
+  const activeGlobalDisplay = activeGlobalFacts?.displayPath ?? activeGlobal?.displayPath ?? DEFAULT_GLOBAL_DISPLAY[activeGlobalRoot]
+  const anyGlobalOverLimit = (projects?.globals ?? chain?.globals ?? []).some((file) => file.overLimit === true)
+
+  const globalChip = (root: GlobalRootId): React.ReactElement => {
+    const fact = projects?.globals?.find((file) => file.root === root)
+    const editor = globalEditors[root]
+    const displayPath = fact?.displayPath ?? editor?.displayPath ?? DEFAULT_GLOBAL_DISPLAY[root]
+    const exists = fact?.exists ?? editor?.exists ?? false
+    const bytes = fact?.bytes ?? (editor?.exists ? editor.bytes : undefined)
+    const dedupWith = fact?.dedupWith
+    const overLimit = fact?.overLimit === true || editor?.readFailed === 'too-large'
+    const notText = fact?.notText === true || editor?.readFailed === 'not-text'
+    const dirty = editor !== null && editor.readFailed === undefined && editor.draft !== editor.content
+    const active = activeGlobalRoot === root
+    const parts: string[] = []
+    if (!exists) {
+      parts.push(`+ ${displayPath}`)
+    } else {
+      parts.push(displayPath)
+      if (bytes !== undefined) parts.push(`· ${formatBytes(bytes)}`)
+    }
+    if (dedupWith !== undefined) parts.push(`⧉ 同 ${dedupWith}`)
+    if (overLimit) parts.push('⚠超限')
+    if (notText) parts.push('⚠非文本')
+    if (dirty) parts.push('●')
+    const title = overLimit
+      ? '超过 1 MiB：加载器会整体跳过该文件，不计入预算'
+      : notText
+        ? '包含空字节或无效 UTF-8 编码：加载器会跳过该文件，编辑器拒绝载入以防损坏'
+        : dedupWith !== undefined
+          ? `与 ${dedupWith} 内容一致，加载器在同一候选组内去重；编辑会改变去重结果`
+          : displayPath
+    return (
+      <button
+        key={root}
+        type="button"
+        style={{ ...S.chip, ...(exists ? {} : S.chipNew), ...(active ? S.chipActive : {}) }}
+        title={title}
+        aria-pressed={active}
+        onClick={() => setActiveGlobalRoot(root)}
+      >{parts.join(' ')}</button>
+    )
+  }
 
   const conflictBanner = (onReload: () => void, onOverwrite: () => void): React.ReactElement => (
     <div style={{ ...S.banner, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -623,8 +790,10 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
           个性化指令
         </h3>
         <p style={S.sub}>
-          编辑 DeepSeek Harness 的工作区指令文件（AGENTS.md 体系）。全局指令对所有项目生效，项目指令只作用于对应目录。
-          字节合计为源文件估算（已排除超 1 MiB 被加载器跳过的文件、同目录去重文件），与加载器渲染后上下文的实际预算占用不完全等价。
+          编辑 DeepSeek Harness 的基线指令文件（AGENTS.md 体系）：全局链（~/.dsh/AGENTS.md → ~/.agents/AGENTS.md）与项目基线链（项目根 → 工作目录）。
+          全局链和项目链各自拥有独立的默认 64.0 KB（65,536 字节）渲染预算，合计最多约 128 KB；若宿主配置了自定义 maxBytes，实际预算可能不同。
+          字节合计为源文件估算（已排除超过 1 MiB、含空字节或无效 UTF-8、以及同组内容重复的文件），与加载器渲染后上下文的实际占用不完全等价。
+          工作目录之下更深的嵌套指令文件不会预先探测：只有当前会话中一次成功的官方 read/write/edit 工具触及该目录下的文件后，DSH 才会动态加载它们——需要编辑时请在外部修改，或把该子目录作为项目加入。
         </p>
       </div>
 
@@ -638,60 +807,85 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
       <div style={S.card}>
         <div style={S.row}>
           <strong style={{ fontSize: 13 }}>全局指令</strong>
-          {global_ !== null && <span style={S.path}>{global_.displayPath}</span>}
+          <span style={S.path}>
+            全局链 {formatBytes(userGlobalBytes)} / {formatBytes(userGlobalBudgetBytes)}
+          </span>
+          <span style={{ ...S.barOuter, maxWidth: 180 }}>
+            <span style={{ ...S.barInner, width: `${Math.min(100, globalRatio * 100)}%`, background: byteColor(globalRatio) }} />
+          </span>
+          {userGlobalOverBudget && (
+            <span style={{ fontSize: 12.5, color: 'rgba(220,38,38,0.9)', fontWeight: 600 }}>
+              ⚠ 超出全局链预算
+            </span>
+          )}
         </div>
-        {global_ === null
+        <div style={S.row}>
+          {GLOBAL_ROOT_ORDER.map((root) => globalChip(root))}
+        </div>
+        {activeGlobal === null
           ? <p style={S.hint}>加载中…</p>
-          : global_.readFailed === 'too-large' ? (
-          <p style={S.hint}>⚠ 全局文件超过 1 MiB：加载器会整体跳过它（不计入预算），编辑器也不载入这么大的正文——请在本插件外编辑该文件。</p>
-          ) : global_.readFailed === 'failed' ? (
+          : activeGlobal.readFailed === 'too-large' ? (
+          <p style={S.hint}>⚠ {activeGlobalDisplay} 超过 1 MiB：加载器会整体跳过它（不计入预算），编辑器也不载入这么大的正文——请在本插件外编辑该文件。</p>
+          ) : activeGlobal.readFailed === 'not-text' ? (
+          <p style={S.hint}>⚠ {activeGlobalDisplay} 包含空字节或无效 UTF-8 编码：加载器会跳过它（不计入预算），编辑器拒绝载入以免损坏文件——请在本插件外处理该文件。</p>
+          ) : activeGlobal.readFailed === 'failed' ? (
           <div style={S.row}>
-            <p style={{ ...S.hint, margin: 0, flex: 1, minWidth: 0 }}>全局文件读取失败：{global_.readErrorMessage}</p>
-            <button type="button" style={S.button} onClick={() => void loadGlobal()}>重试</button>
+            <p style={{ ...S.hint, margin: 0, flex: 1, minWidth: 0 }}>全局文件读取失败：{activeGlobal.readErrorMessage}</p>
+            <button type="button" style={S.button} onClick={() => void loadGlobal(activeGlobalRoot)}>重试</button>
           </div>
           ) : (
           <>
+            <span style={S.path}>{activeGlobalDisplay}</span>
             <textarea
               style={S.textarea}
-              value={global_.draft}
+              value={activeGlobal.draft}
               spellCheck={false}
               onChange={(event) => {
                 const draft = event.target.value
-                globalDraftRef.current = draft
-                setGlobal((previous) => previous === null ? previous : { ...previous, draft })
+                const root = activeGlobalRoot
+                globalDraftRefs.current[root] = draft
+                setGlobalEditors((previous) => {
+                  const target = previous[root]
+                  if (target === null) return previous
+                  return { ...previous, [root]: { ...target, draft } }
+                })
               }}
               placeholder={'## 全局偏好\n\n在这里写下希望所有会话遵守的约定，例如语言、代码风格、回复习惯……'}
             />
-            {global_.conflict && conflictBanner(
-              () => void loadGlobal(),
+            {activeGlobal.conflict && conflictBanner(
+              () => void loadGlobal(activeGlobalRoot),
               () => void saveGlobal(true),
             )}
             <div style={S.row}>
-              <span style={S.path}>{bytesOf(global_.draft)} 字节 / {budgetBytes} 预算</span>
+              <span style={S.path}>{bytesOf(activeGlobal.draft)} 字节 / {formatBytes(userGlobalBudgetBytes)} 全局链预算</span>
               <span style={{ flex: 1 }} />
               <button
                 type="button"
                 style={S.button}
-                onClick={() => setGlobal((previous) => {
-                  if (previous === null) return previous
-                  globalDraftRef.current = previous.content
-                  return { ...previous, draft: previous.content }
-                })}
-                disabled={global_.draft === global_.content}
+                onClick={() => {
+                  const root = activeGlobalRoot
+                  setGlobalEditors((previous) => {
+                    const target = previous[root]
+                    if (target === null) return previous
+                    globalDraftRefs.current[root] = target.content
+                    return { ...previous, [root]: { ...target, draft: target.content } }
+                  })
+                }}
+                disabled={activeGlobal.draft === activeGlobal.content}
               >还原</button>
               <button
                 type="button"
                 style={S.primary}
                 onClick={() => void saveGlobal(false)}
-                disabled={busyRef.current || global_.draft === global_.content}
+                disabled={busyRef.current || activeGlobal.draft === activeGlobal.content}
               >保存</button>
             </div>
           </>
           )}
         {/* AIE-BUDGET-003: the over-limit fact must not depend on reading the
-            body — surface it from the chain view in every editor state. */}
-        {chain?.global.overLimit === true && global_?.readFailed !== 'too-large' && (
-          <p style={S.hint}>⚠ 全局文件超过 1 MiB：加载器会整体跳过它（未计入下方预算）。</p>
+            body — surface it from the facts in every editor state. */}
+        {anyGlobalOverLimit && activeGlobal?.readFailed !== 'too-large' && (
+          <p style={S.hint}>⚠ 存在超过 1 MiB 的全局文件：加载器会整体跳过它（未计入全局链预算）。</p>
         )}
       </div>
 
@@ -704,13 +898,18 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
           {projects !== null && (
             <span style={S.path}>
               {usableProjects.length} 个项目
-              {chain !== null ? ` · 链上 ${formatBytes(totalBytes)} / ${formatBytes(budgetBytes)}` : ''}
+              {chain !== null ? ` · 项目链 ${formatBytes(projectBytes)} / ${formatBytes(projectBudgetBytes)}` : ''}
+            </span>
+          )}
+          {chain !== null && projectOverBudget && (
+            <span style={{ fontSize: 12.5, color: 'rgba(220,38,38,0.9)', fontWeight: 600 }}>
+              ⚠ 超出项目链预算
             </span>
           )}
           <span style={{ flex: 1 }} />
           {chain !== null && (
             <span style={{ ...S.barOuter, maxWidth: 220 }}>
-              <span style={{ ...S.barInner, width: `${Math.min(100, ratio * 100)}%`, background: byteColor(ratio) }} />
+              <span style={{ ...S.barInner, width: `${Math.min(100, projectRatio * 100)}%`, background: byteColor(projectRatio) }} />
             </span>
           )}
         </div>
@@ -726,7 +925,7 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
                 value={selectedDir ?? ''}
                 onChange={(event) => {
                   const dir = event.target.value
-                  setSelectedDir(dir === '' ? null : dir)
+                  setSelectedDirSynced(dir === '' ? null : dir)
                   // AIE-UI-002: closing the editor invalidates its in-flight reads.
                   ++editingReqRef.current
                   setEditing(null)
@@ -787,9 +986,10 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
                     </div>
                     <div style={S.row}>
                       {dir.slots.map((slot) => {
-                        const label = slot.dedupWith !== undefined
+                        const base = slot.dedupWith !== undefined
                           ? `⧉ ${slot.name}（同 ${slot.dedupWith}）`
-                          : `${slot.name}${slot.bytes !== undefined ? ` · ${formatBytes(slot.bytes)}` : ''}${slot.overLimit ? ' ⚠超限' : ''}`
+                          : `${slot.name}${slot.bytes !== undefined ? ` · ${formatBytes(slot.bytes)}` : ''}`
+                        const label = `${base}${slot.overLimit ? ' ⚠超限' : ''}${slot.notText ? ' ⚠非文本' : ''}`
                         if (slot.exists) {
                           return (
                             <button
@@ -798,7 +998,11 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
                               style={S.chip}
                               title={slot.overLimit
                                 ? '超过 1 MiB：加载器会整体跳过该文件，不计入预算'
-                                : slot.dedupWith !== undefined ? '与同级文件内容一致，加载器已去重；编辑会破坏去重' : undefined}
+                                : slot.notText
+                                  ? '包含空字节或无效 UTF-8 编码：加载器会跳过该文件，点击将报错并拒绝载入以防损坏'
+                                  : slot.readFailed
+                                    ? '读取失败：加载器无法读取该文件，不计入预算'
+                                    : slot.dedupWith !== undefined ? '与同级文件内容一致，加载器已去重；编辑会破坏去重' : undefined}
                               onClick={() => void openEditor(dir.absolutePath, slot)}
                             >{label}</button>
                           )
@@ -856,7 +1060,7 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
       </div>
 
       <p style={S.hint}>
-        ⓘ 加载顺序：全局 → 项目根 → 子目录，越具体的越优先；同目录内容一致的文件只加载一份（⧉ 标记）；全部内容共享 {formatBytes(budgetBytes)} 预算，超预算时较宽泛的文件先被省略。没有文件监视器：保存后新会话保证生效，已开启的会话由指令加载器在下一次文件操作后自动同步。
+        ⓘ 加载顺序：全局链（~/.dsh/AGENTS.md → ~/.agents/AGENTS.md）→ 项目根 → … → 工作目录，越具体的越优先；同一候选组内内容一致的文件只加载一份（⧉ 标记）；全局链与项目链各自独立适用默认 64.0 KB（65,536 字节）预算（合计最多约 128 KB，若宿主配置了自定义 maxBytes 则可能不同），超预算时较宽泛的文件先被省略。工作目录之下更深的嵌套指令只有当前会话中一次成功的官方 read/write/edit 工具触及该目录下的文件后才会被 DSH 动态加载——需要编辑时请在外部修改，或把该子目录作为项目加入。没有文件监视器：保存后新会话保证生效；已开启的会话会在下一次成功的 read/write/edit 工具操作或会话恢复后同步。
       </p>
     </div>
   )

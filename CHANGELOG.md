@@ -1,5 +1,16 @@
 # 更新记录 / Changelog
 
+## 0.3.0（2026-12-20）
+
+- 适配 DSH 0.3：支持双全局指令根 `$DSH_HOME/AGENTS.md`（默认 `~/.dsh/AGENTS.md`）与 `$DSH_AGENTS_HOME/AGENTS.md`（默认 `~/.agents/AGENTS.md`）的独立编辑、同候选组去重与全局链去重后字节统计；全局链与项目链各自适用独立的默认 64.0 KB（65,536 字节）渲染预算，合计最多约 128 KB（宿主自定义 `maxBytes` 时可能不同）。
+- 与 DSH 0.3 的 `dsh-fs` 一致：发现与读取阶段拒绝含空字节或无效 UTF-8 的 `not-text` 文件，加载链将其排除出去重与预算，编辑器拒绝载入/写入以防损坏；客户端对宿主纯文本 401/403/503 认证拒绝返回可读提示，不再抛出 JSON 解析异常。
+- 三条 API 路由显式声明 `auth: 'required'`，继续保留 loopback Host、严格同源 JSON、文件名白名单、realpath 祖先链校验、mtime 冲突栅栏与队列内复检；从 `dsh.client.inject` 移除 `@deepseek-ai/dsh-client-runtime`，客户端 bundle 不再引用该运行时。
+- 更新界面与文档：分别显示全局链与项目链预算条及超限警示，标注全局 `⚠超限`/`⚠非文本` 与项目 `⚠非文本` 徽标；准确说明基线链（全局链 + 项目根 → 工作目录）、`cwd` 以下动态嵌套指令边界，以及「新会话保证生效；已开启的会话在下一次成功的 read/write/edit 工具操作或会话恢复后同步」。
+- Adapt to DSH 0.3: edit both user-global instruction roots (`$DSH_HOME/AGENTS.md`, default `~/.dsh/AGENTS.md`, and `$DSH_AGENTS_HOME/AGENTS.md`, default `~/.agents/AGENTS.md`) with same-group dedup and deduplicated global byte counts; the global chain and project chain now each get an independent default 64.0 KB (65,536-byte) rendering budget, up to roughly 128 KB combined (a custom host `maxBytes` may differ).
+- Match DSH 0.3 `dsh-fs`: files containing NUL bytes or invalid UTF-8 are rejected as `not-text`, excluded from dedup and budget in discovery, and refused by the editor to prevent corruption; plain-text 401/403/503 host auth rejections surface as readable errors instead of JSON parse exceptions.
+- All three API routes explicitly declare `auth: 'required'` alongside loopback Host, strict same-origin JSON, filename whitelist, realpath containment, mtime fencing and in-queue re-check; removed `@deepseek-ai/dsh-client-runtime` from `dsh.client.inject`, and the client bundle no longer references that runtime.
+- UI and docs now separate the global-chain and project-chain budget meters and over-budget warnings, mark global `⚠超限`/`⚠非文本` and project `⚠非文本` chips, and accurately document the baseline chain (global chain + project root → working directory), the dynamic nested-instruction boundary below `cwd`, and that new sessions are guaranteed to pick up saves while open sessions sync on the next successful read/write/edit tool touch or on session resume.
+
 ## 0.2.6（2026-11-24）
 
 - 精简英文首页的功能说明，安装指引指向本版。

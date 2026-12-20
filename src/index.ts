@@ -33,24 +33,40 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-workspace'
 import type {} from '@deepseek-ai/dsh-session-query'
 import {
+  agentsHomeDisplay,
   ancestorChain,
   buildChain,
-  countedGlobalBytes,
+  buildGlobalChain,
   DEFAULT_MAX_BYTES,
   dirKey,
   dshHomeDisplay,
   EDITABLE_NAMES,
   enqueueWrite,
+  evaluateDualChainBudget,
   findProjectRoot,
-  globalOverLimit,
   MAX_SOURCE_BYTES,
   mergeSessionWorkspaces,
+  readStrictUtf8File,
+  resolveAgentsHome,
   resolveDshHome,
+  resolveGlobalTarget,
   statFile,
   USER_GLOBAL_FILE,
-  userGlobalDisplayPath,
-  userGlobalPath,
 } from './chain.ts'
+import type { GlobalRootId } from './chain.ts'
+
+/** Optional third argument passed by the DSH 0.3 WebServer after auth. */
+interface AdmittedPeerLike {
+  principal?: {
+    kind?: unknown
+  }
+}
+
+declare module '@deepseek-ai/dsh-host-webserver' {
+  interface WebRoute {
+    auth?: 'required' | 'anonymous' | 'deny'
+  }
+}
 
 export const name = 'agent-instructions-editor'
 export const inject: string[] = []
@@ -133,6 +149,21 @@ const guardHost = (req: IncomingMessage, res: ServerResponse): boolean => {
   return true
 }
 
+/**
+ * Explicit owner-only peer guard for DSH 0.3 hosts: when the WebServer passes
+ * the admitted peer, only a session whose principal kind is `owner` may reach
+ * the personalization routes. `peer === undefined` preserves compatibility
+ * with DSH 0.2 hosts and unit harnesses that do not pass a third argument.
+ */
+const guardOwner = (peer: AdmittedPeerLike | undefined, res: ServerResponse): boolean => {
+  if (peer === undefined) return true
+  if (peer.principal?.kind !== 'owner') {
+    sendJson(res, 403, { ok: false, error: 'owner-required', message: '只有宿主所有者会话可以访问个性化指令。' })
+    return false
+  }
+  return true
+}
+
 const guardWrite = (req: IncomingMessage, res: ServerResponse): boolean => {
   const contentType = (req.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase()
   if (contentType !== 'application/json') {
@@ -185,6 +216,8 @@ function isNoiseDir(dir: string): boolean {
   if (path.dirname(resolved) === resolved) return true // filesystem root
   const home = resolveDshHome()
   if (resolved === home || resolved === path.dirname(home)) return true
+  const agentsHome = resolveAgentsHome()
+  if (resolved === agentsHome || resolved === path.dirname(agentsHome)) return true
   return resolved === path.resolve(os.homedir()) || resolved === os.tmpdir()
 }
 
@@ -342,25 +375,26 @@ export function apply(ctx: Context, config: Config): void {
     return [...byKey.values()]
   }
 
-  /** Global file facts + project registry with realpaths resolved lazily. */
+  /** Global chain facts + project registry with realpaths resolved lazily. */
   const projectsView = async () => {
-    const globalPath = userGlobalPath()
-    const globalStat = await statFile(globalPath)
+    const globalChain = await buildGlobalChain()
     const entries: (ProjectEntry & { missing?: boolean })[] = []
     for (const entry of await registeredProjects()) {
       entries.push({ ...entry, ...(entry.realpath === null ? { missing: true } : {}) })
     }
+    const primary = globalChain.files.find((file) => file.root === 'dsh') ?? globalChain.files[0]
+    const { root: _root, ...primaryFacts } = primary
     return {
       writable: settingsService?.writable ?? false,
       revision: currentRevision(),
       home: dshHomeDisplay(resolveDshHome()),
+      agentsHome: agentsHomeDisplay(resolveAgentsHome()),
       budgetBytes: DEFAULT_MAX_BYTES,
-      global: {
-        absolutePath: globalPath,
-        displayPath: userGlobalDisplayPath(),
-        exists: globalStat !== 'absent' && globalStat !== 'unavailable',
-        ...(typeof globalStat === 'object' ? { bytes: globalStat.size, mtimeMs: globalStat.mtimeMs } : {}),
-      },
+      global: primaryFacts,
+      globals: globalChain.files,
+      userGlobalBytes: globalChain.totalBytes,
+      userGlobalBudgetBytes: globalChain.budgetBytes,
+      userGlobalOverBudget: globalChain.overBudget,
       projects: entries,
     }
   }
@@ -391,22 +425,26 @@ export function apply(ctx: Context, config: Config): void {
   type TargetFailure = { error: string; message?: string }
 
   /** Whitelist + realpath containment — the whole write-path security model. */
-  const resolveTarget = async (scope: unknown, dir: unknown, name: unknown): Promise<Target | TargetFailure> => {
+  const resolveTarget = async (scope: unknown, dir: unknown, name: unknown, root: unknown): Promise<Target | TargetFailure> => {
     if (typeof name !== 'string' || !EDITABLE_NAMES.includes(name)) return { error: 'invalid-name' }
     if (name.includes('/') || name.includes('\\') || name.includes('..')) return { error: 'invalid-name' }
     if (scope === 'global') {
-      // The global scope is exactly one file — a different `name` must not
-      // silently retarget to ~/.dsh/AGENTS.md.
+      // The global scope is exactly one file per root, never any other name,
+      // directory or path.
       if (dir !== undefined || name !== USER_GLOBAL_FILE) return { error: 'invalid-target' }
-      return { absolutePath: userGlobalPath(), displayPath: userGlobalDisplayPath() }
+      if (root !== undefined && root !== 'dsh' && root !== 'agents') return { error: 'invalid-target' }
+      const resolvedRoot: GlobalRootId = root === undefined ? 'dsh' : root
+      const target = resolveGlobalTarget(resolvedRoot)
+      return { absolutePath: target.absolutePath, displayPath: target.displayPath }
     }
+    if (root !== undefined) return { error: 'invalid-target' }
     if (scope !== 'project' || typeof dir !== 'string' || dir === '') return { error: 'invalid-target' }
     const real = await safeRealpath(dir)
     if (real === null) return { error: 'unknown-project' }
     const { dirs, rootsByDir } = await editableChainDirs()
-    const root = dirs.has(real) ? rootsByDir.get(real) : undefined
-    if (root === undefined) return { error: 'dir-not-editable' }
-    return { absolutePath: path.join(real, name), displayPath: path.relative(root, path.join(real, name)) }
+    const projectRoot = dirs.has(real) ? rootsByDir.get(real) : undefined
+    if (projectRoot === undefined) return { error: 'dir-not-editable' }
+    return { absolutePath: path.join(real, name), displayPath: path.relative(projectRoot, path.join(real, name)) }
   }
 
   type FileReadResult = { status: number; payload: Record<string, unknown> }
@@ -420,13 +458,14 @@ export function apply(ctx: Context, config: Config): void {
     if (stat.size > MAX_SOURCE_BYTES) {
       return { status: 400, payload: { ok: false, error: 'file-too-large', message: `文件超过 ${MAX_SOURCE_BYTES} 字节上限（加载器也会跳过它），请在编辑器外处理。` } }
     }
-    let content: string
-    try {
-      content = await fs.readFile(target.absolutePath, 'utf8')
-    } catch {
+    const read = await readStrictUtf8File(target.absolutePath)
+    if (!read.ok) {
+      if (read.error === 'not-text') {
+        return { status: 400, payload: { ok: false, error: 'not-text', message: '文件包含空字节或无效 UTF-8 编码（加载器会跳过它），请在编辑器外处理。' } }
+      }
       return { status: 503, payload: { ok: false, error: 'read-failed' } }
     }
-    return { status: 200, payload: { ok: true, exists: true, ...target, content, bytes: stat.size, mtimeMs: stat.mtimeMs } }
+    return { status: 200, payload: { ok: true, exists: true, ...target, content: read.content, bytes: stat.size, mtimeMs: stat.mtimeMs } }
   }
 
   const atomicWrite = async (targetPath: string, content: string): Promise<{ bytes: number; mtimeMs: number }> => {
@@ -473,8 +512,10 @@ export function apply(ctx: Context, config: Config): void {
     wctx.effect(() => web.register({
       kind: 'exact',
       path: `${API_BASE}/projects`,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
+      auth: 'required',
+      handler: async (req: IncomingMessage, res: ServerResponse, peer?: AdmittedPeerLike) => {
         if (!guardHost(req, res)) return
+        if (!guardOwner(peer, res)) return
         if (req.method === 'GET') {
           if (settingsFailure !== undefined || settingsService === undefined || resolveEntryId() === undefined) {
             sendJson(res, 503, { ok: false, error: 'not-ready', message: settingsFailure ?? '设置服务尚未就绪或未定位到自身 profile 条目。' })
@@ -575,8 +616,10 @@ export function apply(ctx: Context, config: Config): void {
     wctx.effect(() => web.register({
       kind: 'exact',
       path: `${API_BASE}/chain`,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
+      auth: 'required',
+      handler: async (req: IncomingMessage, res: ServerResponse, peer?: AdmittedPeerLike) => {
         if (!guardHost(req, res)) return
+        if (!guardOwner(peer, res)) return
         if (req.method !== 'GET') {
           sendJson(res, 405, { ok: false, error: 'method-not-allowed' })
           return
@@ -594,20 +637,31 @@ export function apply(ctx: Context, config: Config): void {
           return
         }
         const view = await buildChain(real)
-        const globalPath = userGlobalPath()
-        const globalStat = await statFile(globalPath)
-        const globalExists = globalStat !== 'absent' && globalStat !== 'unavailable'
-        const globalBytes = typeof globalStat === 'object' ? globalStat.size : 0
-        const globalInfo = { exists: globalExists, bytes: globalBytes }
+        const globalChain = await buildGlobalChain()
+        const budget = evaluateDualChainBudget(globalChain.totalBytes, view.totalBytes, DEFAULT_MAX_BYTES)
         sendJson(res, 200, {
           ok: true,
           ...view,
-          global: { ...globalInfo, overLimit: globalOverLimit(globalInfo) },
-          // AIE-BUDGET-003: single sum point — the loader skips sources over
-          // 1 MiB, so they must not be counted here either. The client adds
-          // nothing on top of this.
-          totalBytes: view.totalBytes + countedGlobalBytes(globalInfo),
+          globals: globalChain.files,
+          global: {
+            exists: globalChain.files.some((file) => file.exists),
+            bytes: globalChain.totalBytes,
+            overLimit: globalChain.hasOverLimit,
+          },
+          // Dual-chain budgets: each chain is measured against its own
+          // maxBytes (default 65,536). `totalBytes` remains the combined
+          // source-file estimate for compatibility and is not the per-chain
+          // comparison value. Over-1 MiB, unreadable and non-text sources are
+          // already excluded above.
+          userGlobalBytes: budget.userGlobal.bytes,
+          userGlobalBudgetBytes: budget.userGlobal.budgetBytes,
+          userGlobalOverBudget: budget.userGlobal.overBudget,
+          projectBytes: budget.project.bytes,
+          projectBudgetBytes: budget.project.budgetBytes,
+          projectOverBudget: budget.project.overBudget,
+          totalBytes: budget.combinedBytes,
           budgetBytes: DEFAULT_MAX_BYTES,
+          combinedBudgetBytes: budget.combinedBudgetBytes,
         })
       },
     }), 'agent-instructions-editor: chain route')
@@ -616,11 +670,13 @@ export function apply(ctx: Context, config: Config): void {
     wctx.effect(() => web.register({
       kind: 'exact',
       path: `${API_BASE}/file`,
-      handler: async (req: IncomingMessage, res: ServerResponse) => {
+      auth: 'required',
+      handler: async (req: IncomingMessage, res: ServerResponse, peer?: AdmittedPeerLike) => {
         if (!guardHost(req, res)) return
+        if (!guardOwner(peer, res)) return
         if (req.method === 'GET') {
           const query = new URL(req.url ?? '/', 'http://localhost').searchParams
-          const target = await resolveTarget(query.get('scope') ?? undefined, query.get('dir') ?? undefined, query.get('name'))
+          const target = await resolveTarget(query.get('scope') ?? undefined, query.get('dir') ?? undefined, query.get('name'), query.get('root') ?? undefined)
           if ('error' in target) {
             sendJson(res, target.error === 'invalid-name' || target.error === 'invalid-target' ? 400 : 403, { ok: false, error: target.error, message: target.message })
             return
@@ -650,7 +706,11 @@ export function apply(ctx: Context, config: Config): void {
           sendJson(res, 413, { ok: false, error: 'file-too-large', message: `内容超过 ${MAX_SOURCE_BYTES} 字节上限。` })
           return
         }
-        const target = await resolveTarget(body.scope, body.dir, body.name)
+        if (content.includes('\0')) {
+          sendJson(res, 400, { ok: false, error: 'not-text', message: '内容包含空字节，无法作为文本指令文件写入。' })
+          return
+        }
+        const target = await resolveTarget(body.scope, body.dir, body.name, body.root)
         if ('error' in target) {
           sendJson(res, target.error === 'invalid-name' || target.error === 'invalid-target' ? 400 : 403, { ok: false, error: target.error, message: target.message })
           return
@@ -662,11 +722,30 @@ export function apply(ctx: Context, config: Config): void {
         // sees the first writer's fresh mtime and gets 409 instead of
         // silently clobbering it. Different targets still run concurrently.
         try {
-          const written = await enqueueWrite(target.absolutePath, async () => {
+          // Canonicalize the target directory before building the queue key so
+          // directory-symlinked homes (e.g. /tmp -> /private/tmp) and
+          // case-variant paths on Windows share one write queue.
+          const queueDir = (await safeRealpath(path.dirname(target.absolutePath))) ?? path.dirname(target.absolutePath)
+          const queueKey = dirKey(path.join(queueDir, path.basename(target.absolutePath)))
+          const written = await enqueueWrite(queueKey, async () => {
             const stat = await statFile(target.absolutePath)
             if (stat === 'unavailable') return { status: 503 as const, payload: { ok: false, error: 'stat-failed' } }
             const expectedMtimeMs = body.expectedMtimeMs
             if (typeof stat === 'object') {
+              // Never overwrite an existing over-limit or non-text file: the
+              // editor cannot represent its contents, so a blind overwrite
+              // would destroy data it never showed the user. Check before the
+              // mtime fence so even a matching mtime is refused.
+              if (stat.size > MAX_SOURCE_BYTES) {
+                return { status: 400 as const, payload: { ok: false, error: 'file-too-large', message: `目标文件超过 ${MAX_SOURCE_BYTES} 字节上限，请在编辑器外处理。` } }
+              }
+              const existing = await readStrictUtf8File(target.absolutePath)
+              if (!existing.ok) {
+                if (existing.error === 'not-text') {
+                  return { status: 400 as const, payload: { ok: false, error: 'not-text', message: '目标文件包含空字节或无效 UTF-8 编码，编辑器拒绝覆盖以防损坏非文本文件，请在编辑器外处理。' } }
+                }
+                return { status: 503 as const, payload: { ok: false, error: 'read-failed' } }
+              }
               // Existing file: a numeric matching mtime fences concurrent
               // edits; anything else (missing, stale, or a
               // create-over-appearance) is a conflict the client resolves by
