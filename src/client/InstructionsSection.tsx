@@ -11,6 +11,7 @@ import type { ChainView, FileSlotView, FileWriteResult, GlobalRootId, ProjectsVi
 import { chainResultMayLand, classifyGlobalRead, mergeFreshContent, mergeSaveSuccess, projectsResultMayLand, responseIsCurrent } from './editState.ts'
 import type { GlobalReadState } from './editState.ts'
 import { SectionIcon } from './icon.tsx'
+import { zh, type LocaleKey } from './locales.ts'
 
 export interface InstructionsSectionInjected {
   readProjects: () => Promise<ProjectsView>
@@ -43,7 +44,9 @@ export interface InstructionsSectionInjected {
   subscribeRefresh: (fn: () => void) => () => void
 }
 
-export type InstructionsSectionProps = PropsRuntime<'settings.section'> & InjectFace<InstructionsSectionInjected>
+export type InstructionsSectionProps = PropsRuntime<'settings.section'> & InjectFace<InstructionsSectionInjected> & {
+  t?: (key: LocaleKey, params?: Record<string, unknown>) => string
+}
 
 const encoder = new TextEncoder()
 const bytesOf = (text: string): number => encoder.encode(text).length
@@ -53,167 +56,640 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024).toFixed(1)} KB`
 }
 
+type Translate = (key: LocaleKey, params?: Record<string, unknown>) => string
+
+/** Tiny `{name}` fallback formatter used when the locale seat is absent (tests / SSR). */
+function formatTemplate(template: string, params?: Record<string, unknown>): string {
+  if (params === undefined) return template
+  return template.replace(/\{(\w+)\}/g, (match, name: string) => {
+    const value = params[name]
+    return value === undefined || value === null ? match : String(value)
+  })
+}
+
+function makeTranslator(props: InstructionsSectionProps): Translate {
+  const provided = props.t
+  if (typeof provided === 'function') {
+    return (key, params) => provided(key, params)
+  }
+  return (key, params) => formatTemplate(zh[key], params)
+}
+
 const OPEN_KEY = 'aie.projects.open'
 const SELECTED_KEY = 'aie.selected.dir'
 
-// ── styles (theme-neutral: rgba grays work on light and dark) ───────────────
+// ── scoped styles (DSH 0.3 theme tokens with light/dark fallbacks) ──────────
 
-// ── typography（可读性分层：中文长文 vs 短技术值）───────────────────────────
-// 正文字段（AGENTS.md 指令正文等长中文文本）——可读性关键：跟随界面字体，放弃等宽
-const proseStyle = {
-  fontFamily: 'inherit',
-  fontSize: 13.5,
-  lineHeight: 1.6,
-} as const
+const STYLE_ID = 'aie-editor-styles'
+const EDITOR_CSS = `
+.aie-root, .aie-root * { box-sizing: border-box; }
+.aie-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  max-width: 860px;
+  color: var(--dsw-alias-label-primary, inherit);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.aie-root button { font-family: inherit; }
+.aie-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding: 2px 2px 0;
+  min-width: 0;
+}
+.aie-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.aie-heading {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 24px;
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.aie-ghost {
+  border: none;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  font-size: 12.5px;
+  line-height: 20px;
+  font-weight: 400;
+  padding: 3px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+.aie-ghost:hover,
+.aie-ghost[aria-expanded="true"] {
+  color: var(--dsw-alias-label-primary, inherit);
+  background: var(--dsw-alias-bg-module-platform, rgba(128,128,128,0.06));
+}
+.aie-rules {
+  background: var(--dsw-alias-bg-module-platform, rgba(128,128,128,0.06));
+  border: none;
+  border-radius: var(--dsw-radius-md, 12px);
+  padding: 12px 14px;
+  min-width: 0;
+}
+.aie-rules-grid {
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.aie-rules-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  min-width: 0;
+}
+.aie-rules-row dt {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.55;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+}
+.aie-rules-row dd {
+  margin: 0;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  overflow-wrap: anywhere;
+}
+.aie-surface {
+  background: var(--dsw-alias-bg-module-platform, rgba(128,128,128,0.06));
+  border: none;
+  border-radius: var(--dsw-radius-md, 12px);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.aie-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.aie-project-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.aie-section-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 22px;
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.aie-section-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: -2px 0 -2px -4px;
+  padding: 2px 5px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary, inherit);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 22px;
+  cursor: pointer;
+}
+.aie-section-toggle:hover {
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base, rgba(128,128,128,0.08)));
+}
+.aie-chevron {
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  font-size: 11px;
+  line-height: 1;
+}
+.aie-count {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.aie-budget-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.aie-budget-text {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.aie-warn-text {
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 500;
+  color: #b91c1c;
+  white-space: nowrap;
+}
+body[data-ds-dark-theme] .aie-warn-text,
+body[data-ds-dark-theme] .aie-btn-danger,
+body[data-ds-dark-theme] .aie-alert-danger,
+body[data-ds-dark-theme] .aie-flash-error {
+  color: #fca5a5;
+}
+body[data-ds-dark-theme] .aie-alert-warn,
+body[data-ds-dark-theme] .aie-conflict {
+  background: rgba(217,119,6,0.18);
+  color: #fde68a;
+}
+body[data-ds-dark-theme] .aie-flash-ok {
+  background: rgba(22,163,74,0.16);
+  color: #86efac;
+}
+.aie-meter {
+  display: inline-flex;
+  width: 96px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--dsw-alias-border-l2, rgba(128,128,128,0.2));
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+.aie-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 160ms ease;
+}
+.aie-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.aie-row-wrap { flex-wrap: wrap; }
+.aie-chip-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.aie-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 9px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.22));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  font-family: Consolas, Menlo, ui-monospace, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  text-align: left;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+.aie-chip:hover {
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base, rgba(128,128,128,0.08)));
+  border-color: var(--dsw-alias-border-l3, rgba(128,128,128,0.32));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.aie-chip-new {
+  border-style: dashed;
+  border-color: var(--dsw-alias-border-l3, rgba(128,128,128,0.32));
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  opacity: 1;
+}
+.aie-chip-new:hover {
+  border-color: var(--dsw-alias-border-l4, rgba(128,128,128,0.42));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.aie-chip-warn {
+  border-color: rgba(185,28,28,0.34);
+  background: rgba(220,38,38,0.07);
+  color: #b91c1c;
+}
+.aie-chip-warn:hover {
+  border-color: rgba(185,28,28,0.52);
+  background: rgba(220,38,38,0.11);
+  color: #991b1b;
+}
+body[data-ds-dark-theme] .aie-chip-warn {
+  border-color: rgba(252,165,165,0.34);
+  background: rgba(220,38,38,0.16);
+  color: #fca5a5;
+}
+body[data-ds-dark-theme] .aie-chip-warn:hover {
+  border-color: rgba(252,165,165,0.55);
+  background: rgba(220,38,38,0.24);
+  color: #fecaca;
+}
+.aie-chip.aie-chip-active,
+.aie-chip.aie-chip-active:hover {
+  border-style: solid;
+  border-color: var(--dsw-alias-button-info-fill, #4d6bfe);
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base, transparent));
+  color: var(--dsw-alias-label-primary, inherit);
+  font-weight: 500;
+  opacity: 1;
+}
+.aie-textarea {
+  display: block;
+  width: 100%;
+  min-height: 220px;
+  padding: 11px 13px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.22));
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base, transparent));
+  color: var(--dsw-alias-label-primary, inherit);
+  font-family: inherit;
+  font-size: 13.5px;
+  line-height: 1.65;
+  resize: vertical;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.aie-textarea-project { min-height: 150px; }
+.aie-textarea::placeholder,
+.aie-input::placeholder {
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.82));
+  opacity: 1;
+}
+.aie-editor-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.aie-status {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.aie-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.aie-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 5px 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, filter 140ms ease;
+}
+.aie-btn-secondary {
+  border-color: var(--dsw-alias-border-l2, rgba(128,128,128,0.22));
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base, transparent));
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+}
+.aie-btn-secondary:hover:not(:disabled) {
+  border-color: var(--dsw-alias-border-l3, rgba(128,128,128,0.32));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.aie-btn-primary {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--dsw-alias-button-info-fill, #4d6bfe) 86%, #000);
+  color: #fff;
+}
+.aie-btn-primary:hover:not(:disabled) {
+  background: var(--dsw-alias-button-info-fill, #4d6bfe);
+}
+.aie-btn-ghost {
+  min-height: 26px;
+  padding: 4px 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  font-weight: 400;
+}
+.aie-btn-ghost:hover:not(:disabled) {
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base, rgba(128,128,128,0.06)));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.aie-btn-danger {
+  border-color: transparent;
+  background: transparent;
+  color: #b91c1c;
+}
+.aie-btn-danger:hover:not(:disabled) { background: rgba(220,38,38,0.10); }
+.aie-root button:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.aie-root :is(textarea, input, select):focus-visible {
+  outline: none;
+  border-color: var(--dsw-alias-button-info-fill, #4d6bfe);
+  box-shadow: 0 0 0 2px rgba(77,107,254,0.22);
+}
+.aie-root button:focus-visible {
+  outline: 1px solid var(--dsw-alias-button-info-fill, #4d6bfe);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 2px rgba(77,107,254,0.18);
+}
+.aie-toolbar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.aie-toolbar-btn {
+  flex: 0 0 auto;
+  min-width: 96px;
+}
+.aie-select {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.22));
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+  color: var(--dsw-alias-label-primary, inherit);
+  font-family: inherit;
+  font-size: 13px;
+}
+.aie-select option {
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.aie-input {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.22));
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base, transparent));
+  color: var(--dsw-alias-label-primary, inherit);
+  font-family: Consolas, Menlo, ui-monospace, monospace;
+  font-size: 12.5px;
+}
+.aie-chain {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.aie-dir {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.14));
+  padding: 10px 0 2px;
+  min-width: 0;
+}
+.aie-dir-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.aie-dir-path {
+  min-width: 0;
+  font-family: Consolas, Menlo, ui-monospace, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  overflow-wrap: anywhere;
+}
+.aie-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base, rgba(128,128,128,0.08)));
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.aie-inline-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--dsw-alias-border-l2, rgba(128,128,128,0.2));
+  min-width: 0;
+}
+.aie-inline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.aie-inline-path {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.aie-mono {
+  min-width: 0;
+  font-family: Consolas, Menlo, ui-monospace, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  overflow-wrap: anywhere;
+}
+.aie-hint {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,0.85));
+  overflow-wrap: anywhere;
+}
+.aie-alert {
+  margin: 0;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.aie-alert-warn {
+  background: rgba(217,119,6,0.12);
+  color: #92400e;
+}
+.aie-alert-danger {
+  background: rgba(220,38,38,0.10);
+  color: #b91c1c;
+}
+.aie-flash {
+  padding: 8px 11px;
+  border: none;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.aie-flash-ok {
+  background: rgba(22,163,74,0.10);
+  color: #15803d;
+}
+.aie-flash-error {
+  background: rgba(220,38,38,0.10);
+  color: #b91c1c;
+}
+.aie-conflict {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: rgba(217,119,6,0.12);
+  color: #92400e;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.aie-conflict-text {
+  flex: 1 1 200px;
+  min-width: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.aie-conflict-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+@media (max-width: 520px) {
+  .aie-root { gap: 10px; }
+  .aie-surface { padding: 12px; }
+  .aie-header { align-items: flex-start; }
+  .aie-section-head { align-items: flex-start; }
+  .aie-budget-wrap { justify-content: flex-start; width: 100%; }
+  .aie-toolbar-btn { min-width: 78px; }
+  .aie-editor-footer { align-items: flex-start; }
+  .aie-actions { margin-left: 0; }
+  .aie-rules-row { grid-template-columns: 1fr; gap: 2px; }
+}
+`
 
-// 技术/短字段（路径、字节读数、文件名等短英文值）——保留等宽，字号加大（原先 12/12.5 的等宽小字是看不清的主因）
-const monoStyle = {
-  fontFamily: 'Consolas, Menlo, monospace',
-  fontSize: 13,
-  lineHeight: 1.5,
-} as const
+let styleUsers = 0
 
-// 标签与说明文字
-const labelStyle = { fontSize: 13, opacity: 0.75 } as const
-
-const S = {
-  root: { display: 'flex', flexDirection: 'column', gap: 14, maxWidth: 860 } as React.CSSProperties,
-  heading: { fontSize: 15, fontWeight: 600, margin: 0 } as React.CSSProperties,
-  sub: { ...labelStyle, margin: 0 } as React.CSSProperties,
-  card: {
-    border: '1px solid rgba(128,128,128,0.35)',
-    borderRadius: 8,
-    padding: 12,
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 8,
-  } as React.CSSProperties,
-  row: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } as React.CSSProperties,
-  path: { ...monoStyle, opacity: 0.65 } as React.CSSProperties,
-  textarea: {
-    width: '100%',
-    minHeight: 170,
-    boxSizing: 'border-box',
-    ...proseStyle,
-    padding: 8,
-    border: '1px solid rgba(128,128,128,0.4)',
-    borderRadius: 6,
-    background: 'transparent',
-    color: 'inherit',
-    resize: 'vertical',
-    whiteSpace: 'pre-wrap',
-    overflowWrap: 'anywhere',
-  } as React.CSSProperties,
-  button: {
-    padding: '4px 12px',
-    fontSize: 13,
-    borderRadius: 6,
-    border: '1px solid rgba(128,128,128,0.4)',
-    background: 'transparent',
-    color: 'inherit',
-    cursor: 'pointer',
-  } as React.CSSProperties,
-  primary: {
-    padding: '4px 14px',
-    fontSize: 13,
-    borderRadius: 6,
-    border: '1px solid transparent',
-    background: 'rgba(59,130,246,0.9)',
-    color: '#fff',
-    cursor: 'pointer',
-  } as React.CSSProperties,
-  danger: {
-    padding: '4px 12px',
-    fontSize: 13,
-    borderRadius: 6,
-    border: '1px solid rgba(220,38,38,0.55)',
-    background: 'transparent',
-    color: 'inherit',
-    cursor: 'pointer',
-  } as React.CSSProperties,
-  chip: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 4,
-    padding: '2px 9px',
-    // 文件名/字节读数是短技术值 → 等宽（读数与大小时不打表）
-    ...monoStyle,
-    fontSize: 12.5,
-    lineHeight: 1.4,
-    borderRadius: 999,
-    border: '1px solid rgba(128,128,128,0.45)',
-    background: 'transparent',
-    color: 'inherit',
-    cursor: 'pointer',
-  } as React.CSSProperties,
-  chipNew: {
-    borderStyle: 'dashed',
-    opacity: 0.7,
-  } as React.CSSProperties,
-  chipActive: {
-    borderColor: 'rgba(59,130,246,0.9)',
-    boxShadow: '0 0 0 1px rgba(59,130,246,0.45) inset',
-    fontWeight: 600,
-  } as React.CSSProperties,
-  barOuter: {
-    height: 6,
-    borderRadius: 3,
-    background: 'rgba(128,128,128,0.25)',
-    overflow: 'hidden',
-    flex: 1,
-    minWidth: 120,
-  } as React.CSSProperties,
-  barInner: { height: '100%', borderRadius: 3 } as React.CSSProperties,
-  hint: { fontSize: 12.5, opacity: 0.65, margin: 0 } as React.CSSProperties,
-  banner: {
-    fontSize: 13,
-    padding: '6px 10px',
-    borderRadius: 6,
-    background: 'rgba(217,119,6,0.14)',
-    border: '1px solid rgba(217,119,6,0.45)',
-  } as React.CSSProperties,
-  ok: {
-    fontSize: 13,
-    padding: '6px 10px',
-    borderRadius: 6,
-    background: 'rgba(22,163,74,0.12)',
-    border: '1px solid rgba(22,163,74,0.4)',
-  } as React.CSSProperties,
-  error: {
-    fontSize: 13,
-    padding: '6px 10px',
-    borderRadius: 6,
-    background: 'rgba(220,38,38,0.12)',
-    border: '1px solid rgba(220,38,38,0.45)',
-  } as React.CSSProperties,
-  select: {
-    fontSize: 13,
-    padding: '3px 6px',
-    borderRadius: 6,
-    border: '1px solid rgba(128,128,128,0.4)',
-    // 不透明底色：原生 <select> 弹层会跟随该背景色渲染。
-    // 若为 transparent，Chromium 会退回默认浅色弹层面板，
-    // 而 option 文字沿用主题前景色，深色主题下即成白底白字。
-    background: 'var(--dsw-alias-bg-layer-2)',
-    color: 'inherit',
-    maxWidth: 420,
-  } as React.CSSProperties,
-  input: {
-    ...monoStyle,
-    padding: '3px 8px',
-    borderRadius: 6,
-    border: '1px solid rgba(128,128,128,0.4)',
-    background: 'transparent',
-    color: 'inherit',
-    flex: 1,
-    minWidth: 220,
-  } as React.CSSProperties,
+/** Inject the scoped style sheet once (idempotent + ref-counted). */
+function acquireEditorStyles(): () => void {
+  if (typeof document === 'undefined' || !document.head) return () => {}
+  let style = document.getElementById(STYLE_ID) as HTMLStyleElement | null
+  if (style === null) {
+    style = document.createElement('style')
+    style.id = STYLE_ID
+    style.textContent = EDITOR_CSS
+    document.head.appendChild(style)
+  }
+  styleUsers += 1
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    styleUsers = Math.max(0, styleUsers - 1)
+    if (styleUsers === 0 && style.parentNode !== null) style.parentNode.removeChild(style)
+  }
 }
 
 function byteColor(ratio: number): string {
-  if (ratio >= 1) return 'rgba(220,38,38,0.85)'
-  if (ratio >= 0.7) return 'rgba(217,119,6,0.85)'
-  return 'rgba(22,163,74,0.75)'
+  if (ratio >= 1) return 'var(--dsw-alias-state-error-primary, #dc2626)'
+  if (ratio >= 0.7) return 'var(--dsw-alias-state-warn-label, #d97706)'
+  return 'var(--dsw-alias-state-success-primary, #16a34a)'
 }
 
 // ── component ───────────────────────────────────────────────────────────────
@@ -252,9 +728,11 @@ interface EditingState {
 
 export function InstructionsSection(props: InstructionsSectionProps): React.ReactElement {
   const { readProjects, writeProjects, readChain, readFile, writeFile, pickDirectory, subscribeRefresh } = props
+  const t = makeTranslator(props)
 
   const aliveRef = useRef(true)
   useEffect(() => () => { aliveRef.current = false }, [])
+  useEffect(() => acquireEditorStyles(), [])
 
   const [projects, setProjects] = useState<ProjectsView | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -262,6 +740,7 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
   const [selectedDir, setSelectedDir] = useState<string | null>(() => window.localStorage.getItem(SELECTED_KEY))
   const [chain, setChain] = useState<ChainView | null>(null)
   const [manualDir, setManualDir] = useState('')
+  const [rulesOpen, setRulesOpen] = useState(false)
   const [flash, setFlash] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
   const [globalEditors, setGlobalEditors] = useState<Record<GlobalRootId, GlobalEditor | null>>({ dsh: null, agents: null })
   const [activeGlobalRoot, setActiveGlobalRoot] = useState<GlobalRootId>('dsh')
@@ -529,8 +1008,8 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
         refreshBudget()
         const diverged = globalDraftRefs.current[savedRoot] !== snapshot
         showFlash({ kind: 'ok', text: diverged
-          ? '已保存，但保存期间你又有新的输入尚未写入磁盘——请再次保存。'
-          : '全局指令已保存。新会话保证生效；已开启的会话会在下一次成功的 read/write/edit 工具操作或会话恢复后同步。' })
+          ? t('flashGlobalSavedDiverged')
+          : t('flashGlobalSaved') })
       } else if (result.conflict) {
         if (stillCurrent) {
           setGlobalEditors((previous) => {
@@ -540,7 +1019,7 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
           })
         }
       } else {
-        say('error', result.message ?? '保存失败')
+        say('error', result.message ?? t('saveFailed'))
       }
     } catch (error) {
       if (aliveRef.current) say('error', error instanceof Error ? error.message : String(error))
@@ -555,7 +1034,7 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
     if (projects === null || busyRef.current) return
     const trimmed = dir.trim()
     if (trimmed === '' || !(trimmed.startsWith('\\') || trimmed.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(trimmed))) {
-      say('error', '请提供绝对路径（如 E:\\path\\to\\project）。')
+      say('error', t('errorAbsolutePath'))
       return
     }
     busyRef.current = true
@@ -577,12 +1056,12 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
           setOpen(true)
           window.localStorage.setItem(OPEN_KEY, '1')
         }
-        showFlash({ kind: 'ok', text: '项目已添加。' })
+        showFlash({ kind: 'ok', text: t('flashProjectAdded') })
       } else if (result.conflict) {
-        say('error', '项目列表已被其他窗口修改，请重试。')
+        say('error', t('flashProjectsConflict'))
         void loadProjects(true)
       } else {
-        say('error', result.message ?? '添加失败')
+        say('error', result.message ?? t('addFailed'))
       }
     } finally {
       busyRef.current = false
@@ -592,7 +1071,7 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
 
   const removeProject = async (id: string, label: string): Promise<void> => {
     if (projects === null || busyRef.current) return
-    if (!window.confirm(`从列表移除项目「${label}」？\n（只从编辑器列表移除，不会删除任何文件）`)) return
+    if (!window.confirm(t('confirmRemoveProject', { label }))) return
     busyRef.current = true
     try {
       const result = await writeProjects({ op: 'remove', id }, projects.revision)
@@ -602,12 +1081,12 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
         // roll back the freshly mutated view.
         ++projectsReqRef.current
         setProjects(result.view)
-        showFlash({ kind: 'ok', text: '已移除。' })
+        showFlash({ kind: 'ok', text: t('flashProjectRemoved') })
       } else if (result.conflict) {
-        say('error', '项目列表已被其他窗口修改，请重试。')
+        say('error', t('flashProjectsConflict'))
         void loadProjects(true)
       } else {
-        say('error', result.message ?? '移除失败')
+        say('error', result.message ?? t('removeFailed'))
       }
     } finally {
       busyRef.current = false
@@ -672,7 +1151,7 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
         // click-time `selectedDir` closure would re-read the OLD project if
         // the user switched while the save was in flight.
         refreshBudget()
-        showFlash({ kind: 'ok', text: `已保存 ${editing.displayPath}。新会话保证生效；已开启的会话会在下一次成功的 read/write/edit 工具操作或会话恢复后同步。` })
+        showFlash({ kind: 'ok', text: t('flashProjectSaved', { path: editing.displayPath }) })
       } else if (result.conflict) {
         setEditing((previous) => {
           if (previous === null) return previous
@@ -680,7 +1159,7 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
           return { ...previous, conflict: true }
         })
       } else {
-        say('error', result.message ?? '保存失败')
+        say('error', result.message ?? t('saveFailed'))
       }
     } catch (error) {
       if (aliveRef.current) say('error', error instanceof Error ? error.message : String(error))
@@ -733,6 +1212,25 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
   const activeGlobalDisplay = activeGlobalFacts?.displayPath ?? activeGlobal?.displayPath ?? DEFAULT_GLOBAL_DISPLAY[activeGlobalRoot]
   const anyGlobalOverLimit = (projects?.globals ?? chain?.globals ?? []).some((file) => file.overLimit === true)
 
+  const globalDirty = activeGlobal !== null && activeGlobal.draft !== activeGlobal.content
+  const globalStatus = activeGlobal === null
+    ? ''
+    : !activeGlobal.exists
+      ? globalDirty
+        ? t('globalStatusAbsentDirty', { size: formatBytes(bytesOf(activeGlobal.draft)) })
+        : t('globalStatusAbsentClean')
+      : globalDirty
+        ? t('globalStatusUnsaved', { size: formatBytes(bytesOf(activeGlobal.draft)) })
+        : t('globalStatusSaved', { size: formatBytes(bytesOf(activeGlobal.draft)) })
+
+  const editingStatus = editing === null
+    ? ''
+    : !editing.exists
+      ? t('draftStatusNewUnsaved', { size: formatBytes(bytesOf(editing.draft)) })
+      : editing.draft !== editing.content
+        ? t('draftStatusUnsaved', { size: formatBytes(bytesOf(editing.draft)) })
+        : t('draftStatusSaved', { size: formatBytes(bytesOf(editing.draft)) })
+
   const globalChip = (root: GlobalRootId): React.ReactElement => {
     const fact = projects?.globals?.find((file) => file.root === root)
     const editor = globalEditors[root]
@@ -747,26 +1245,34 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
     const parts: string[] = []
     if (!exists) {
       parts.push(`+ ${displayPath}`)
+    } else if (dedupWith !== undefined) {
+      parts.push(displayPath)
+      parts.push(`· ${t('chipDedup', { path: dedupWith })}`)
     } else {
       parts.push(displayPath)
-      if (bytes !== undefined) parts.push(`· ${formatBytes(bytes)}`)
+      if (bytes !== undefined) parts.push(t('chipBytes', { size: formatBytes(bytes) }))
     }
-    if (dedupWith !== undefined) parts.push(`⧉ 同 ${dedupWith}`)
-    if (overLimit) parts.push('⚠超限')
-    if (notText) parts.push('⚠非文本')
+    if (overLimit) parts.push(t('chipOverLimit'))
+    if (notText) parts.push(t('chipNotText'))
     if (dirty) parts.push('●')
     const title = overLimit
-      ? '超过 1 MiB：加载器会整体跳过该文件，不计入预算'
+      ? t('tooltipGlobalOverLimit')
       : notText
-        ? '包含空字节或无效 UTF-8 编码：加载器会跳过该文件，编辑器拒绝载入以防损坏'
+        ? t('tooltipGlobalNotText')
         : dedupWith !== undefined
-          ? `与 ${dedupWith} 内容一致，加载器在同一候选组内去重；编辑会改变去重结果`
+          ? t('tooltipGlobalDedup', { path: dedupWith })
           : displayPath
+    const className = [
+      'aie-chip',
+      exists ? '' : 'aie-chip-new',
+      overLimit || notText ? 'aie-chip-warn' : '',
+      active ? 'aie-chip-active' : '',
+    ].filter(Boolean).join(' ')
     return (
       <button
         key={root}
         type="button"
-        style={{ ...S.chip, ...(exists ? {} : S.chipNew), ...(active ? S.chipActive : {}) }}
+        className={className}
         title={title}
         aria-pressed={active}
         onClick={() => setActiveGlobalRoot(root)}
@@ -775,71 +1281,106 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
   }
 
   const conflictBanner = (onReload: () => void, onOverwrite: () => void): React.ReactElement => (
-    <div style={{ ...S.banner, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-      <span>文件已被外部修改。</span>
-      <button type="button" style={S.button} onClick={onReload}>从磁盘重新加载（丢弃本地修改）</button>
-      <button type="button" style={S.danger} onClick={onOverwrite}>用当前内容覆盖</button>
+    <div className="aie-conflict" role="alert">
+      <span className="aie-conflict-text">{t('conflict')}</span>
+      <div className="aie-conflict-actions">
+        <button type="button" className="aie-btn aie-btn-secondary" onClick={onReload}>{t('reloadFromDisk')}</button>
+        <button type="button" className="aie-btn aie-btn-danger" onClick={onOverwrite}>{t('overwrite')}</button>
+      </div>
     </div>
   )
 
   return (
-    <div style={S.root}>
-      <div>
-        <h3 style={{ ...S.heading, display: 'flex', alignItems: 'center', gap: 8 }}>
+    <div className="aie-root">
+      <header className="aie-header">
+        <div className="aie-title">
           <SectionIcon size={18} />
-          个性化指令
-        </h3>
-        <p style={S.sub}>
-          编辑 DeepSeek Harness 的基线指令文件（AGENTS.md 体系）：全局链（~/.dsh/AGENTS.md → ~/.agents/AGENTS.md）与项目基线链（项目根 → 工作目录）。
-          全局链和项目链各自拥有独立的默认 64.0 KB（65,536 字节）渲染预算，合计最多约 128 KB；若宿主配置了自定义 maxBytes，实际预算可能不同。
-          字节合计为源文件估算（已排除超过 1 MiB、含空字节或无效 UTF-8、以及同组内容重复的文件），与加载器渲染后上下文的实际占用不完全等价。
-          工作目录之下更深的嵌套指令文件不会预先探测：只有当前会话中一次成功的官方 read/write/edit 工具触及该目录下的文件后，DSH 才会动态加载它们——需要编辑时请在外部修改，或把该子目录作为项目加入。
-        </p>
-      </div>
+          <h3 className="aie-heading">{t('title')}</h3>
+        </div>
+        <button
+          type="button"
+          className="aie-ghost"
+          aria-expanded={rulesOpen}
+          aria-controls="aie-rules-panel"
+          onClick={() => setRulesOpen((previous) => !previous)}
+        >{rulesOpen ? t('rulesToggleOpen') : t('rulesToggleClosed')}</button>
+      </header>
+
+      {rulesOpen && (
+        <section id="aie-rules-panel" className="aie-rules" aria-label={t('rulesPanelLabel')}>
+          <dl className="aie-rules-grid">
+            <div className="aie-rules-row">
+              <dt>{t('rulesOrderLabel')}</dt>
+              <dd>{t('rulesOrderBody')}</dd>
+            </div>
+            <div className="aie-rules-row">
+              <dt>{t('rulesBudgetLabel')}</dt>
+              <dd>{t('rulesBudgetBody')}</dd>
+            </div>
+            <div className="aie-rules-row">
+              <dt>{t('rulesSyncLabel')}</dt>
+              <dd>{t('rulesSyncBody')}</dd>
+            </div>
+            <div className="aie-rules-row">
+              <dt>{t('rulesNestedLabel')}</dt>
+              <dd>{t('rulesNestedBody')}</dd>
+            </div>
+          </dl>
+        </section>
+      )}
 
       {flash !== null && (
-        <div style={flash.kind === 'ok' ? S.ok : S.error} onClick={() => showFlash(null)} role="status">
+        <div className={`aie-flash ${flash.kind === 'ok' ? 'aie-flash-ok' : 'aie-flash-error'}`} onClick={() => showFlash(null)} role="status">
           {flash.text}
         </div>
       )}
 
       {/* ── 全局 ─────────────────────────────────────────────────────── */}
-      <div style={S.card}>
-        <div style={S.row}>
-          <strong style={{ fontSize: 13 }}>全局指令</strong>
-          <span style={S.path}>
-            全局链 {formatBytes(userGlobalBytes)} / {formatBytes(userGlobalBudgetBytes)}
-          </span>
-          <span style={{ ...S.barOuter, maxWidth: 180 }}>
-            <span style={{ ...S.barInner, width: `${Math.min(100, globalRatio * 100)}%`, background: byteColor(globalRatio) }} />
-          </span>
-          {userGlobalOverBudget && (
-            <span style={{ fontSize: 12.5, color: 'rgba(220,38,38,0.9)', fontWeight: 600 }}>
-              ⚠ 超出全局链预算
+      <section className="aie-surface" aria-label={t('globalTitle')}>
+        <div className="aie-section-head">
+          <h4 className="aie-section-title">{t('globalTitle')}</h4>
+          <div className="aie-budget-wrap">
+            {userGlobalOverBudget && (
+              <span className="aie-warn-text" role="alert">{t('globalOverBudget')}</span>
+            )}
+            <span className="aie-budget-text">
+              {t('globalChainBudget', { used: formatBytes(userGlobalBytes), budget: formatBytes(userGlobalBudgetBytes) })}
             </span>
-          )}
+            <span
+              className="aie-meter"
+              role="progressbar"
+              aria-label={t('globalTitle')}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(Math.min(100, globalRatio * 100))}
+            >
+              <span className="aie-meter-fill" style={{ width: `${Math.min(100, globalRatio * 100)}%`, background: byteColor(globalRatio) }} />
+            </span>
+          </div>
         </div>
-        <div style={S.row}>
+        <div className="aie-chip-row">
           {GLOBAL_ROOT_ORDER.map((root) => globalChip(root))}
         </div>
         {activeGlobal === null
-          ? <p style={S.hint}>加载中…</p>
+          ? <p className="aie-hint">{t('loading')}</p>
           : activeGlobal.readFailed === 'too-large' ? (
-          <p style={S.hint}>⚠ {activeGlobalDisplay} 超过 1 MiB：加载器会整体跳过它（不计入预算），编辑器也不载入这么大的正文——请在本插件外编辑该文件。</p>
+          <p className="aie-alert aie-alert-warn">{t('tooLargeGlobalBody', { path: activeGlobalDisplay })}</p>
           ) : activeGlobal.readFailed === 'not-text' ? (
-          <p style={S.hint}>⚠ {activeGlobalDisplay} 包含空字节或无效 UTF-8 编码：加载器会跳过它（不计入预算），编辑器拒绝载入以免损坏文件——请在本插件外处理该文件。</p>
+          <p className="aie-alert aie-alert-warn">{t('notTextGlobalBody', { path: activeGlobalDisplay })}</p>
           ) : activeGlobal.readFailed === 'failed' ? (
-          <div style={S.row}>
-            <p style={{ ...S.hint, margin: 0, flex: 1, minWidth: 0 }}>全局文件读取失败：{activeGlobal.readErrorMessage}</p>
-            <button type="button" style={S.button} onClick={() => void loadGlobal(activeGlobalRoot)}>重试</button>
+          <div className="aie-row aie-row-wrap">
+            <p className="aie-alert aie-alert-danger" style={{ flex: '1 1 220px', minWidth: 0 }}>
+              {t('globalReadFailed', { message: activeGlobal.readErrorMessage ?? '' })}
+            </p>
+            <button type="button" className="aie-btn aie-btn-secondary" onClick={() => void loadGlobal(activeGlobalRoot)}>{t('retry')}</button>
           </div>
           ) : (
           <>
-            <span style={S.path}>{activeGlobalDisplay}</span>
             <textarea
-              style={S.textarea}
+              className="aie-textarea"
               value={activeGlobal.draft}
               spellCheck={false}
+              aria-label={activeGlobalDisplay}
               onChange={(event) => {
                 const draft = event.target.value
                 const root = activeGlobalRoot
@@ -850,78 +1391,89 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
                   return { ...previous, [root]: { ...target, draft } }
                 })
               }}
-              placeholder={'## 全局偏好\n\n在这里写下希望所有会话遵守的约定，例如语言、代码风格、回复习惯……'}
+              placeholder={t('globalPlaceholder')}
             />
             {activeGlobal.conflict && conflictBanner(
               () => void loadGlobal(activeGlobalRoot),
               () => void saveGlobal(true),
             )}
-            <div style={S.row}>
-              <span style={S.path}>{bytesOf(activeGlobal.draft)} 字节 / {formatBytes(userGlobalBudgetBytes)} 全局链预算</span>
-              <span style={{ flex: 1 }} />
-              <button
-                type="button"
-                style={S.button}
-                onClick={() => {
-                  const root = activeGlobalRoot
-                  setGlobalEditors((previous) => {
-                    const target = previous[root]
-                    if (target === null) return previous
-                    globalDraftRefs.current[root] = target.content
-                    return { ...previous, [root]: { ...target, draft: target.content } }
-                  })
-                }}
-                disabled={activeGlobal.draft === activeGlobal.content}
-              >还原</button>
-              <button
-                type="button"
-                style={S.primary}
-                onClick={() => void saveGlobal(false)}
-                disabled={busyRef.current || activeGlobal.draft === activeGlobal.content}
-              >保存</button>
+            <div className="aie-editor-footer">
+              <span className="aie-status">{globalStatus}</span>
+              <div className="aie-actions">
+                <button
+                  type="button"
+                  className="aie-btn aie-btn-secondary"
+                  onClick={() => {
+                    const root = activeGlobalRoot
+                    setGlobalEditors((previous) => {
+                      const target = previous[root]
+                      if (target === null) return previous
+                      globalDraftRefs.current[root] = target.content
+                      return { ...previous, [root]: { ...target, draft: target.content } }
+                    })
+                  }}
+                  disabled={activeGlobal.draft === activeGlobal.content}
+                >{t('revert')}</button>
+                <button
+                  type="button"
+                  className="aie-btn aie-btn-primary"
+                  onClick={() => void saveGlobal(false)}
+                  disabled={busyRef.current || activeGlobal.draft === activeGlobal.content}
+                >{t('save')}</button>
+              </div>
             </div>
           </>
           )}
         {/* AIE-BUDGET-003: the over-limit fact must not depend on reading the
             body — surface it from the facts in every editor state. */}
         {anyGlobalOverLimit && activeGlobal?.readFailed !== 'too-large' && (
-          <p style={S.hint}>⚠ 存在超过 1 MiB 的全局文件：加载器会整体跳过它（未计入全局链预算）。</p>
+          <p className="aie-alert aie-alert-warn">{t('anyGlobalOverLimit')}</p>
         )}
-      </div>
+      </section>
 
       {/* ── 项目 ─────────────────────────────────────────────────────── */}
-      <div style={S.card}>
-        <div style={S.row}>
-          <button type="button" style={{ ...S.button, border: 'none', padding: '2px 4px' }} onClick={toggleOpen}>
-            {open ? '▾' : '▸'} 项目指令
-          </button>
-          {projects !== null && (
-            <span style={S.path}>
-              {usableProjects.length} 个项目
-              {chain !== null ? ` · 项目链 ${formatBytes(projectBytes)} / ${formatBytes(projectBudgetBytes)}` : ''}
-            </span>
-          )}
-          {chain !== null && projectOverBudget && (
-            <span style={{ fontSize: 12.5, color: 'rgba(220,38,38,0.9)', fontWeight: 600 }}>
-              ⚠ 超出项目链预算
-            </span>
-          )}
-          <span style={{ flex: 1 }} />
+      <section className="aie-surface" aria-label={t('projectsTitle')}>
+        <div className="aie-section-head">
+          <div className="aie-project-heading">
+            <button type="button" className="aie-section-toggle" aria-expanded={open} onClick={toggleOpen}>
+              <span className="aie-chevron" aria-hidden="true">{open ? '▾' : '▸'}</span>
+              {' '}
+              <span>{t('projectsTitle')}</span>
+            </button>
+            {projects !== null && (
+              <span className="aie-count">{t('projectCount', { count: usableProjects.length })}</span>
+            )}
+          </div>
           {chain !== null && (
-            <span style={{ ...S.barOuter, maxWidth: 220 }}>
-              <span style={{ ...S.barInner, width: `${Math.min(100, projectRatio * 100)}%`, background: byteColor(projectRatio) }} />
-            </span>
+            <div className="aie-budget-wrap">
+              {projectOverBudget && (
+                <span className="aie-warn-text" role="alert">{t('projectOverBudget')}</span>
+              )}
+              <span className="aie-budget-text">
+                {t('projectChainBudget', { used: formatBytes(projectBytes), budget: formatBytes(projectBudgetBytes) })}
+              </span>
+              <span
+                className="aie-meter"
+                role="progressbar"
+                aria-label={t('projectsTitle')}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(Math.min(100, projectRatio * 100))}
+              >
+                <span className="aie-meter-fill" style={{ width: `${Math.min(100, projectRatio * 100)}%`, background: byteColor(projectRatio) }} />
+              </span>
+            </div>
           )}
         </div>
 
         {open && (
           projects === null
-            ? <p style={S.hint}>{loadError ?? '加载中…'}</p>
+            ? <p className="aie-hint">{loadError ?? t('loading')}</p>
             : (
           <>
-            <div style={S.row}>
+            <div className="aie-toolbar-row">
               <select
-                style={S.select}
+                className="aie-select"
                 value={selectedDir ?? ''}
                 onChange={(event) => {
                   const dir = event.target.value
@@ -933,37 +1485,37 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
                   else window.localStorage.setItem(SELECTED_KEY, dir)
                 }}
               >
-                {usableProjects.length === 0 && <option value="">（暂无项目）</option>}
+                {usableProjects.length === 0 && <option value="">{t('noProjects')}</option>}
                 {usableProjects.map((entry) => (
                   <option key={entry.id} value={entry.realpath ?? entry.dir}>
-                    {entry.label}（{entry.source === 'manual' ? '手动' : '自动'}）
+                    {t('projectOption', { label: entry.label, source: entry.source === 'manual' ? t('sourceManual') : t('sourceAuto') })}
                   </option>
                 ))}
               </select>
-              {selectedEntry !== null && selectedEntry !== undefined && selectedEntry.source === 'manual' && (
-                <button
-                  type="button"
-                  style={S.button}
-                  onClick={() => void removeProject(selectedEntry.id.slice('manual:'.length), selectedEntry.label)}
-                >移除</button>
-              )}
               <button
                 type="button"
-                style={S.button}
+                className="aie-btn aie-btn-secondary aie-toolbar-btn"
                 onClick={() => {
                   void (async () => {
                     const dir = await pickDirectory()
                     if (dir !== null) void addProject(dir)
-                    else say('error', '目录选择器不可用，请在下方粘贴路径。')
+                    else say('error', t('flashPickerUnavailable'))
                   })()
                 }}
-              >选择目录…</button>
+              >{t('chooseDirectory')}</button>
+              {selectedEntry !== null && selectedEntry !== undefined && selectedEntry.source === 'manual' && (
+                <button
+                  type="button"
+                  className="aie-btn aie-btn-secondary"
+                  onClick={() => void removeProject(selectedEntry.id.slice('manual:'.length), selectedEntry.label)}
+                >{t('remove')}</button>
+              )}
             </div>
-            <div style={S.row}>
+            <div className="aie-toolbar-row">
               <input
-                style={S.input}
+                className="aie-input"
                 value={manualDir}
-                placeholder="或粘贴项目绝对路径，如 E:\path\to\project"
+                placeholder={t('manualPathPlaceholder')}
                 onChange={(event) => setManualDir(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && manualDir.trim() !== '') void addProject(manualDir)
@@ -971,38 +1523,47 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
               />
               <button
                 type="button"
-                style={S.primary}
+                className="aie-btn aie-btn-secondary aie-toolbar-btn"
                 disabled={manualDir.trim() === '' || busyRef.current}
                 onClick={() => void addProject(manualDir)}
-              >添加</button>
+              >{t('add')}</button>
             </div>
 
             {chain !== null && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div className="aie-chain">
                 {chain.dirs.map((dir) => (
-                  <div key={dir.absolutePath} style={{ borderTop: '1px solid rgba(128,128,128,0.2)', paddingTop: 6 }}>
-                    <div style={{ ...S.path, marginBottom: 4 }}>
-                      {dir.isRoot ? <strong>{dir.displayPath}（项目根）</strong> : dir.displayPath}
+                  <div key={dir.absolutePath} className="aie-dir">
+                    <div className="aie-dir-head">
+                      <span className="aie-dir-path">{dir.displayPath}</span>
+                      {dir.isRoot && <span className="aie-badge">{t('projectRootBadge')}</span>}
                     </div>
-                    <div style={S.row}>
+                    <div className="aie-chip-row">
                       {dir.slots.map((slot) => {
                         const base = slot.dedupWith !== undefined
-                          ? `⧉ ${slot.name}（同 ${slot.dedupWith}）`
-                          : `${slot.name}${slot.bytes !== undefined ? ` · ${formatBytes(slot.bytes)}` : ''}`
-                        const label = `${base}${slot.overLimit ? ' ⚠超限' : ''}${slot.notText ? ' ⚠非文本' : ''}`
+                          ? t('slotDedup', { name: slot.name, other: slot.dedupWith })
+                          : slot.bytes !== undefined
+                            ? t('slotWithBytes', { name: slot.name, size: formatBytes(slot.bytes) })
+                            : slot.name
+                        const label = `${base}${slot.overLimit ? ` ${t('chipOverLimit')}` : ''}${slot.notText ? ` ${t('chipNotText')}` : ''}`
+                        const activeSlot = editing !== null && editing.dir === dir.absolutePath && editing.name === slot.name
                         if (slot.exists) {
+                          const slotClass = [
+                            'aie-chip',
+                            slot.overLimit || slot.notText ? 'aie-chip-warn' : '',
+                            activeSlot ? 'aie-chip-active' : '',
+                          ].filter(Boolean).join(' ')
                           return (
                             <button
                               key={slot.name}
                               type="button"
-                              style={S.chip}
+                              className={slotClass}
                               title={slot.overLimit
-                                ? '超过 1 MiB：加载器会整体跳过该文件，不计入预算'
+                                ? t('tooltipSlotOverLimit')
                                 : slot.notText
-                                  ? '包含空字节或无效 UTF-8 编码：加载器会跳过该文件，点击将报错并拒绝载入以防损坏'
+                                  ? t('tooltipSlotNotText')
                                   : slot.readFailed
-                                    ? '读取失败：加载器无法读取该文件，不计入预算'
-                                    : slot.dedupWith !== undefined ? '与同级文件内容一致，加载器已去重；编辑会破坏去重' : undefined}
+                                    ? t('tooltipSlotReadFailed')
+                                    : slot.dedupWith !== undefined ? t('tooltipSlotDedup') : undefined}
                               onClick={() => void openEditor(dir.absolutePath, slot)}
                             >{label}</button>
                           )
@@ -1011,42 +1572,56 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
                           <button
                             key={slot.name}
                             type="button"
-                            style={{ ...S.chip, ...S.chipNew }}
-                            title={`新建 ${slot.displayPath}`}
+                            className={`aie-chip aie-chip-new${activeSlot ? ' aie-chip-active' : ''}`}
+                            title={t('newFileTitle', { path: slot.displayPath })}
                             onClick={() => void openEditor(dir.absolutePath, slot)}
                           >+ {slot.name}</button>
                         )
                       })}
                     </div>
                     {editing !== null && editing.dir === dir.absolutePath && (
-                      <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                        <span style={S.path}>{editing.displayPath}{editing.exists ? '' : '（新建）'}</span>
+                      <div className="aie-inline-editor">
+                        <div className="aie-inline-head">
+                          <div className="aie-inline-path">
+                            <span className="aie-mono">{editing.displayPath}</span>
+                            {!editing.exists && <span className="aie-badge">{t('newTag')}</span>}
+                          </div>
+                          <button
+                            type="button"
+                            className="aie-btn aie-btn-ghost"
+                            onClick={() => {
+                              ++editingReqRef.current
+                              setEditing(null)
+                            }}
+                          >{t('close')}</button>
+                        </div>
                         <textarea
-                          style={{ ...S.textarea, minHeight: 140 }}
+                          className="aie-textarea aie-textarea-project"
                           value={editing.draft}
                           spellCheck={false}
+                          aria-label={editing.displayPath}
                           onChange={(event) => {
                             const draft = event.target.value
                             setEditing((previous) => previous === null ? previous : { ...previous, draft })
                           }}
                         />
                         {editing.conflict && conflictBanner(() => void reloadEditing(), () => void saveEditing(true))}
-                        <div style={S.row}>
-                          <span style={S.path}>{bytesOf(editing.draft)} 字节</span>
-                          <span style={{ flex: 1 }} />
-                          <button type="button" style={S.button} onClick={() => { ++editingReqRef.current; setEditing(null) }}>关闭</button>
-                          <button
-                            type="button"
-                            style={S.button}
-                            onClick={() => setEditing((previous) => previous === null ? previous : { ...previous, draft: previous.content })}
-                            disabled={editing.draft === editing.content}
-                          >还原</button>
-                          <button
-                            type="button"
-                            style={S.primary}
-                            onClick={() => void saveEditing(false)}
-                            disabled={editingBusyRef.current || editing.draft === editing.content}
-                          >保存</button>
+                        <div className="aie-editor-footer">
+                          <span className="aie-status">{editingStatus}</span>
+                          <div className="aie-actions">
+                            <button
+                              type="button"
+                              className="aie-btn aie-btn-secondary"
+                              onClick={() => setEditing((previous) => previous === null ? previous : { ...previous, draft: previous.content })}
+                              disabled={editing.draft === editing.content}
+                            >{t('revert')}</button>
+                            <button
+                              type="button"
+                              className="aie-btn aie-btn-primary"
+                              onClick={() => void saveEditing(false)}
+                              disabled={editingBusyRef.current || editing.draft === editing.content}
+                            >{t('save')}</button>
+                          </div>
                         </div>
                       </div>
                     )}
@@ -1057,11 +1632,7 @@ export function InstructionsSection(props: InstructionsSectionProps): React.Reac
           </>
           )
         )}
-      </div>
-
-      <p style={S.hint}>
-        ⓘ 加载顺序：全局链（~/.dsh/AGENTS.md → ~/.agents/AGENTS.md）→ 项目根 → … → 工作目录，越具体的越优先；同一候选组内内容一致的文件只加载一份（⧉ 标记）；全局链与项目链各自独立适用默认 64.0 KB（65,536 字节）预算（合计最多约 128 KB，若宿主配置了自定义 maxBytes 则可能不同），超预算时较宽泛的文件先被省略。工作目录之下更深的嵌套指令只有当前会话中一次成功的官方 read/write/edit 工具触及该目录下的文件后才会被 DSH 动态加载——需要编辑时请在外部修改，或把该子目录作为项目加入。没有文件监视器：保存后新会话保证生效；已开启的会话会在下一次成功的 read/write/edit 工具操作或会话恢复后同步。
-      </p>
+      </section>
     </div>
   )
 }

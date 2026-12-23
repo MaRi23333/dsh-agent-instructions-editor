@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-instructions-editor",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Settings-page editor for DeepSeek Harness instruction files: the dual user-global ~/.dsh/AGENTS.md and ~/.agents/AGENTS.md chain, project-chain AGENTS.md/CLAUDE.md files, and AGENTS.local.md/CLAUDE.local.md overlays, with independent dual-chain byte budgets and new-session hints.",
   "keywords": [
     "deepseek-harness",

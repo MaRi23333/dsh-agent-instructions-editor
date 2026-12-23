@@ -1,5 +1,14 @@
 # 更新记录 / Changelog
 
+## 0.3.1（2026-12-22）
+
+- 重设计设置页布局：移除标题下方与页面底部的两段长说明，改为单行页头 + 按需展开的「规则与说明」面板（加载顺序、独立预算、生效时机、嵌套目录四项），默认收起。
+- 精简全局指令区：移除重复的当前路径与预算说明，改为根文件标签 + 当前文件状态；项目指令区采用折叠标题、独立链预算、细线分隔的目录树与内联编辑器。
+- 写作控件改用自适应表面与细边框层级并接入 DSH 0.3 浅色/深色主题 token；界面文案全部接入 DSH 中英文 locale，随宿主语言切换。
+- Redesigned the settings layout: removed both long text walls in favor of a single-row header and an on-demand "Rules & limits" disclosure (order, budgets, sync, nested) that is collapsed by default.
+- Simplified the global editor (root chips + concise current-file status, with no repeated path/budget line) and refined the project section (collapsible heading, independent chain budget, hairline-separated directory tree, inline editor).
+- Writing controls now use adaptive surfaces and hairline borders built on DSH 0.3 light/dark theme tokens, and all UI copy is localized through the DSH Chinese/English locale service.
+
 ## 0.3.0（2026-12-20）
 
 - 适配 DSH 0.3：支持双全局指令根 `$DSH_HOME/AGENTS.md`（默认 `~/.dsh/AGENTS.md`）与 `$DSH_AGENTS_HOME/AGENTS.md`（默认 `~/.agents/AGENTS.md`）的独立编辑、同候选组去重与全局链去重后字节统计；全局链与项目链各自适用独立的默认 64.0 KB（65,536 字节）渲染预算，合计最多约 128 KB（宿主自定义 `maxBytes` 时可能不同）。

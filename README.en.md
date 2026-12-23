@@ -69,12 +69,13 @@ This release adapts to DSH 0.3 (verified against `0.3.0-rc.4`).
 
 ![Personalization settings: global instruction editor, byte budget and project instruction chain](./assets/readme/settings.png)
 
-View and edit global and project instructions on the same settings page. The current
-UI is in Chinese, as shown here.
+View and edit global and project instructions on the same settings page. The screenshot
+shows the Chinese UI; the live UI follows the DeepSeek Harness Chinese/English language
+setting.
 
 ## Host and desktop compatibility
 
-Version **0.3.0** adapts to DeepSeek Harness 0.3 (verified against `0.3.0-rc.4`): it supports the dual user-global instruction roots `$DSH_HOME/AGENTS.md` (default `~/.dsh/AGENTS.md`) and `$DSH_AGENTS_HOME/AGENTS.md` (default `~/.agents/AGENTS.md`) with same-group dedup, gives the global chain and the project chain independent default 64.0 KB budgets, and rejects NUL-byte / invalid UTF-8 `not-text` files consistently with DSH 0.3's `dsh-fs`. The desktop client uses the Web plugin UI, so no separate desktop-specific package is needed. See [CHANGELOG.md](./CHANGELOG.md) for the update notes.
+Version **0.3.1** adapts to DeepSeek Harness 0.3 (based on 0.3.0, verified against `0.3.0-rc.4`): it supports the dual user-global instruction roots `$DSH_HOME/AGENTS.md` (default `~/.dsh/AGENTS.md`) and `$DSH_AGENTS_HOME/AGENTS.md` (default `~/.agents/AGENTS.md`) with same-group dedup, gives the global chain and the project chain independent default 64.0 KB budgets, and rejects NUL-byte / invalid UTF-8 `not-text` files consistently with DSH 0.3's `dsh-fs`. The desktop client uses the Web plugin UI, so no separate desktop-specific package is needed. See [CHANGELOG.md](./CHANGELOG.md) for the update notes.
 
 **If you still use DSH 0.2, keep plugin 0.2.6** (pin the npm install to `dsh-agent-instructions-editor@0.2.6`); **if you still use DSH 0.1, keep plugin 0.1.2** (pin the npm install to `dsh-agent-instructions-editor@0.1.2`) rather than upgrading to this release. Development dependencies and the unit-test typecheck baseline remain pinned to DSH `0.2.0-rc.2`; the 0.3 route `auth: 'required'` contract is declared via module augmentation, and the runtime adaptation target is DSH 0.3 (static compatibility checked against local `0.3.0-rc.4` Desktop).
 
@@ -122,8 +123,8 @@ Then **restart dsh web** (stop the current process, then run `dsh web`) and refr
 Other install sources:
 
 ```sh
-# If installing from npm is not an option, pin the 0.2.6 GitHub tag instead:
-dsh plugin --profile web add github:MaRi23333/dsh-agent-instructions-editor#v0.3.0
+# If installing from npm is not an option, pin the 0.3.1 GitHub tag instead:
+dsh plugin --profile web add github:MaRi23333/dsh-agent-instructions-editor#v0.3.1
 ```
 
 Both methods take effect after restarting dsh web.
@@ -178,8 +179,9 @@ artifacts.
 - There is no file watcher: saved changes are guaranteed in new sessions; open sessions
   sync on the next successful first-party `read`/`write`/`edit` tool touch or on session
   resume.
-- UI copy is currently hardcoded Chinese (a locale dictionary is registered for future
-  `t()` integration).
+- UI copy follows the DeepSeek Harness Chinese/English locale setting (the plugin registers
+  bilingual dictionaries through the host `locale` service and consumes the section `t()`
+  seat).
 
 ## Architecture
 

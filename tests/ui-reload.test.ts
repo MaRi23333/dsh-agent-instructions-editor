@@ -8,6 +8,8 @@
  *   B. an older /projects response cannot overwrite a newer one
  *   C. global dedup after reload updates the chip and drops duplicate bytes
  *   D. project conflict reload refreshes /chain budget and over-budget alert
+ *   E. the rules disclosure is collapsed by default and toggles all four rows
+ *   F. an English translator renders English headings, buttons and budgets
  * Run: pnpm test  (tsx --test)
  */
 import test from 'node:test'
@@ -15,6 +17,8 @@ import assert from 'node:assert/strict'
 import * as React from 'react'
 import { InstructionsSection } from '../src/client/InstructionsSection.tsx'
 import type { InstructionsSectionInjected, InstructionsSectionProps } from '../src/client/InstructionsSection.tsx'
+import { en } from '../src/client/locales.ts'
+import type { LocaleKey } from '../src/client/locales.ts'
 import type {
   ChainView,
   FileWriteResult,
@@ -403,17 +407,25 @@ class FakeBackend implements InstructionsSectionInjected {
   }
 }
 
-function makeProps(backend: FakeBackend): InstructionsSectionProps {
+function makeProps(
+  backend: FakeBackend,
+  t?: (key: LocaleKey, params?: Record<string, unknown>) => string,
+): InstructionsSectionProps {
   return {
     ...backend as unknown as Record<string, unknown>,
+    ...(t !== undefined ? { t } : {}),
   } as unknown as InstructionsSectionProps
 }
 
-function mount(backend: FakeBackend, storage: Record<string, string> = {}): HookHarness {
+function mount(
+  backend: FakeBackend,
+  storage: Record<string, string> = {},
+  t?: (key: LocaleKey, params?: Record<string, unknown>) => string,
+): HookHarness {
   ;(globalThis as unknown as { window: unknown }).window = {
     localStorage: createLocalStorage(storage),
   }
-  return new HookHarness(makeProps(backend))
+  return new HookHarness(makeProps(backend, t))
 }
 
 async function typeInto(harness: HookHarness, textarea: AnyElement, value: string): Promise<void> {
@@ -441,16 +453,16 @@ test('Scenario A: global conflict reload updates body, budget bar and over-budge
   backend.dsh.content = 'a'.repeat(70 * KB)
   backend.dsh.mtimeMs = 200
 
-  // Save hits the mtime fence -> 409 conflict banner.
+  // Save hits the mtime fence -> 409 conflict banner with explicit discard warning.
   const save = harness.buttons('保存')[0]
   assert.ok(save, 'global save button must render')
   save.props.onClick()
   await harness.settle()
-  assert.match(harness.text(), /文件已被外部修改/)
+  assert.match(harness.text(), /文件已被外部修改，重新加载将丢弃本地未保存修改/)
 
   // Reload from disk: /file, /projects and /chain are refreshed.
-  const reload = harness.buttons('从磁盘重新加载')[0]
-  assert.ok(reload, 'conflict reload button must render')
+  const reload = harness.buttons('从磁盘重新加载（丢弃本地修改）')[0]
+  assert.ok(reload, 'conflict reload button must explicitly warn about discarding local edits')
   reload.props.onClick()
   await harness.settle()
 
@@ -493,7 +505,9 @@ test('Scenario B: an older /projects response resolving late cannot roll back 70
   await harness.settle()
   assert.match(harness.text(), /全局链 70\.0 KB \/ 64\.0 KB/, 'newer 70 KB summary must survive')
   assert.match(harness.text(), /⚠ 超出全局链预算/, 'over-budget alert must not disappear')
-  assert.doesNotMatch(harness.text(), /40\.0 KB/, 'stale 40 KB facts must never land')
+  // The editor footer honestly reports the currently loaded 40 KB draft, so
+  // the stale-fact check targets the chain summary specifically.
+  assert.doesNotMatch(harness.text(), /全局链 40\.0 KB/, 'stale 40 KB summary must never land')
   harness.unmount()
 })
 
@@ -580,5 +594,103 @@ test('Scenario D: project conflict reload updates project chain budget bar to 70
   assert.ok(refreshed, 'project editor must show the 70 KB file after reload')
   assert.match(harness.text(), /项目链 70\.0 KB \/ 64\.0 KB/, 'project budget bar must update to 70 KB')
   assert.match(harness.text(), /⚠ 超出项目链预算/, 'project over-budget alert must appear')
+  harness.unmount()
+})
+
+// ── Scenario E: rules disclosure collapse/expand ───────────────────────────
+
+test('Scenario E: rules disclosure is collapsed by default and toggles all four rule rows', async () => {
+  const backend = new FakeBackend()
+  const harness = mount(backend)
+  await harness.settle()
+
+  const toggle = harness.buttons('规则与说明')[0]
+  assert.ok(toggle, 'rules toggle button must render')
+  assert.equal(toggle.props['aria-expanded'], false)
+  assert.equal(toggle.props['aria-controls'], 'aie-rules-panel')
+  assert.equal(harness.elements((node) => node.props.id === 'aie-rules-panel').length, 0, 'rules panel must not render while collapsed')
+  for (const heading of ['加载顺序', '独立预算', '生效时机', '嵌套目录']) {
+    assert.ok(!harness.text().includes(heading), `${heading} must not render while collapsed`)
+  }
+  assert.doesNotMatch(harness.text(), /65,536/)
+
+  toggle.props.onClick()
+  await harness.settle()
+
+  const expanded = harness.buttons('规则与说明')[0]
+  assert.ok(expanded)
+  assert.equal(expanded.props['aria-expanded'], true)
+  assert.equal(harness.elements((node) => node.props.id === 'aie-rules-panel').length, 1)
+  for (const heading of ['加载顺序', '独立预算', '生效时机', '嵌套目录']) {
+    assert.ok(harness.text().includes(heading), `${heading} must render while expanded`)
+  }
+  assert.match(harness.text(), /默认 64\.0 KB 渲染预算/)
+  assert.match(harness.text(), /read\/write\/edit 工具触达或会话恢复后同步/)
+
+  expanded.props.onClick()
+  await harness.settle()
+
+  const collapsed = harness.buttons('规则与说明')[0]
+  assert.equal(collapsed.props['aria-expanded'], false)
+  assert.equal(harness.elements((node) => node.props.id === 'aie-rules-panel').length, 0)
+  assert.ok(!harness.text().includes('加载顺序'))
+  harness.unmount()
+})
+
+// ── Scenario F: English locale seat ────────────────────────────────────────
+
+test('Scenario F: an English translator renders English headings, buttons and budget readouts', async () => {
+  const backend = new FakeBackend()
+  backend.dsh = { exists: true, content: 'a'.repeat(1100), mtimeMs: 10 }
+  const interpolate = (template: string, params?: Record<string, unknown>): string => {
+    if (params === undefined) return template
+    return template.replace(/\{(\w+)\}/g, (match, name: string) => {
+      const value = params[name]
+      return value === undefined || value === null ? match : String(value)
+    })
+  }
+  const t = (key: LocaleKey, params?: Record<string, unknown>): string => interpolate(en[key] ?? key, params)
+  const harness = mount(backend, {}, t)
+  await harness.settle()
+
+  const text = harness.text()
+  assert.match(text, /Personalization/)
+  assert.match(text, /Rules & limits/)
+  assert.match(text, /Global instructions/)
+  assert.match(text, /Project instructions/)
+  assert.match(text, /1 projects?|1 project/)
+  assert.match(text, /Global chain 1\.1 KB \/ 64\.0 KB/)
+  assert.match(text, /1\.1 KB · Saved/)
+  assert.ok(harness.buttons('Save')[0], 'English Save button must render')
+  assert.ok(harness.buttons('Revert')[0], 'English Revert button must render')
+  assert.doesNotMatch(text, /个性化指令|全局指令|项目指令|保存|还原/)
+
+  harness.buttons('Rules & limits')[0].props.onClick()
+  await harness.settle()
+  const expanded = harness.text()
+  assert.match(expanded, /Order/)
+  assert.match(expanded, /Budgets/)
+  assert.match(expanded, /Sync/)
+  assert.match(expanded, /Nested/)
+  assert.doesNotMatch(expanded, /加载顺序|独立预算|生效时机|嵌套目录/)
+
+  // Trigger a 409 conflict in English and verify explicit discard-edits warning + reload.
+  const textarea = harness.textareas()[0]
+  assert.ok(textarea, 'English global textarea must render')
+  await typeInto(harness, textarea, 'a'.repeat(1100) + '\nlocal draft')
+  backend.dsh.content = 'external disk update'
+  backend.dsh.mtimeMs = 20
+  harness.buttons('Save')[0].props.onClick()
+  await harness.settle()
+
+  const conflictText = harness.text()
+  assert.match(conflictText, /File changed on disk\. Reloading discards unsaved local edits\./)
+  const enReload = harness.buttons('Reload (discard edits)')[0]
+  assert.ok(enReload, 'English reload button must warn about discarding edits')
+  assert.ok(harness.buttons('Overwrite with mine')[0], 'English overwrite button must render')
+  enReload.props.onClick()
+  await harness.settle()
+  assert.equal(harness.textareas()[0].props.value, 'external disk update', 'English reload must load disk content')
+  assert.doesNotMatch(harness.text(), /File changed on disk/)
   harness.unmount()
 })

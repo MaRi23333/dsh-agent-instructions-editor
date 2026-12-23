@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import { InstructionsSection, type InstructionsSectionInjected } from './InstructionsSection.tsx'
 import { registerSettingsNavIcon } from './nav-icon.ts'
-import { en, zh } from './locales.ts'
+import { en, zh, type LocaleKey } from './locales.ts'
 import { parseApiResponse } from './editState.ts'
 
 const NS = 'agent-instructions-editor'
@@ -122,28 +122,47 @@ export type FileWriteResult =
   | { ok: true; bytes: number; mtimeMs: number }
   | { ok: false; conflict?: boolean; exists?: boolean; message?: string }
 
-// ── error mapping ──────────────────────────────────────────────────────────
+// ── localization for transport errors ──────────────────────────────────────
 
-const ERROR_TEXT: Record<string, string> = {
-  'not-ready': '插件服务尚未就绪，请稍后重试。',
-  'readonly': '设置当前为只读，无法写入。',
-  'content-type-json-required': '请求被拒绝：写入只接受 JSON。',
-  'cross-origin-forbidden': '请求被拒绝：跨源写入。',
-  'host-not-allowed': '请求被拒绝：目标主机不是本机回环地址。',
-  'owner-required': '请求被拒绝：只有宿主所有者会话可以访问个性化指令。',
-  'body-too-large': '请求体超过上限。',
-  'bad-json': '请求体不是合法 JSON。',
-  'invalid-name': '非法的文件名。',
-  'invalid-target': '非法的目标。',
-  'invalid-dir': '请提供项目的绝对路径。',
-  'dir-missing': '目录不存在或无法访问。',
-  'not-a-directory': '该路径不是目录。',
-  'unknown-project': '未知项目。',
-  'dir-not-editable': '该目录不在可编辑范围内。',
-  'file-too-large': '文件超过 1 MiB 上限（加载器同样会跳过它）。',
-  'not-text': '文件包含空字节或无效 UTF-8 编码（加载器会跳过它），请在编辑器外处理。',
-  'revision-required': '缺少版本号，请刷新后重试。',
-  'unknown-op': '未知操作。',
+type TranslateFn = (key: LocaleKey, params?: Record<string, unknown>) => string
+
+let activeTranslate: TranslateFn | null = null
+
+function formatZhMessage(key: LocaleKey, params?: Record<string, unknown>): string {
+  const template = zh[key]
+  if (params === undefined) return template
+  return template.replace(/\{(\w+)\}/g, (match, name: string) => {
+    const value = params[name]
+    return value === undefined || value === null ? match : String(value)
+  })
+}
+
+function tr(key: LocaleKey, params?: Record<string, unknown>): string {
+  return activeTranslate !== null ? activeTranslate(key, params) : formatZhMessage(key, params)
+}
+
+function errorTextMap(): Record<string, string> {
+  return {
+    'not-ready': tr('apiErrorNotReady'),
+    'readonly': tr('apiErrorReadonly'),
+    'content-type-json-required': tr('apiErrorContentTypeJsonRequired'),
+    'cross-origin-forbidden': tr('apiErrorCrossOriginForbidden'),
+    'host-not-allowed': tr('apiErrorHostNotAllowed'),
+    'owner-required': tr('apiErrorOwnerRequired'),
+    'body-too-large': tr('apiErrorBodyTooLarge'),
+    'bad-json': tr('apiErrorBadJson'),
+    'invalid-name': tr('apiErrorInvalidName'),
+    'invalid-target': tr('apiErrorInvalidTarget'),
+    'invalid-dir': tr('apiErrorInvalidDir'),
+    'dir-missing': tr('apiErrorDirMissing'),
+    'not-a-directory': tr('apiErrorNotADirectory'),
+    'unknown-project': tr('apiErrorUnknownProject'),
+    'dir-not-editable': tr('apiErrorDirNotEditable'),
+    'file-too-large': tr('apiErrorFileTooLarge'),
+    'not-text': tr('apiErrorNotText'),
+    'revision-required': tr('apiErrorRevisionRequired'),
+    'unknown-op': tr('apiErrorUnknownOp'),
+  }
 }
 
 // ── fetch wrappers ─────────────────────────────────────────────────────────
@@ -151,8 +170,9 @@ const ERROR_TEXT: Record<string, string> = {
 async function readProjects(): Promise<ProjectsView> {
   const response = await fetch(`${API_BASE}/projects`, { cache: 'no-store' })
   const raw = await response.text()
-  const parsed = parseApiResponse(response.status, response.ok, raw, '项目列表不可用（插件未加载？）', ERROR_TEXT)
-  if (!parsed.ok || parsed.body === null) throw new Error(parsed.errorMessage ?? '项目列表不可用（插件未加载？）')
+  const fallback = tr('apiFallbackProjectsUnavailable')
+  const parsed = parseApiResponse(response.status, response.ok, raw, fallback, errorTextMap())
+  if (!parsed.ok || parsed.body === null) throw new Error(parsed.errorMessage ?? fallback)
   return parsed.body as unknown as ProjectsView
 }
 
@@ -165,10 +185,11 @@ async function writeProjects(write: ProjectsWrite, expectedRevision?: number): P
       cache: 'no-store',
     })
     const raw = await response.text()
-    const parsed = parseApiResponse(response.status, response.ok, raw, '操作失败', ERROR_TEXT)
+    const fallback = tr('apiFallbackOperationFailed')
+    const parsed = parseApiResponse(response.status, response.ok, raw, fallback, errorTextMap())
     if (response.status === 409) return { ok: false, conflict: true }
     if (!parsed.ok || parsed.body === null) {
-      return { ok: false, message: parsed.errorMessage ?? '操作失败' }
+      return { ok: false, message: parsed.errorMessage ?? fallback }
     }
     return { ok: true, view: parsed.body as unknown as ProjectsView }
   } catch (error) {
@@ -179,8 +200,9 @@ async function writeProjects(write: ProjectsWrite, expectedRevision?: number): P
 async function readChain(dir: string): Promise<ChainView> {
   const response = await fetch(`${API_BASE}/chain?dir=${encodeURIComponent(dir)}`, { cache: 'no-store' })
   const raw = await response.text()
-  const parsed = parseApiResponse(response.status, response.ok, raw, '项目链不可用', ERROR_TEXT)
-  if (!parsed.ok || parsed.body === null) throw new Error(parsed.errorMessage ?? '项目链不可用')
+  const fallback = tr('apiFallbackChainUnavailable')
+  const parsed = parseApiResponse(response.status, response.ok, raw, fallback, errorTextMap())
+  if (!parsed.ok || parsed.body === null) throw new Error(parsed.errorMessage ?? fallback)
   return parsed.body as unknown as ChainView
 }
 
@@ -207,9 +229,10 @@ async function readFile(scope: 'global' | 'project', dir: string | undefined, na
   })
   const response = await fetch(`${API_BASE}/file?${params.toString()}`, { cache: 'no-store' })
   const raw = await response.text()
-  const parsed = parseApiResponse(response.status, response.ok, raw, '文件不可读', ERROR_TEXT)
+  const fallback = tr('apiFallbackFileUnreadable')
+  const parsed = parseApiResponse(response.status, response.ok, raw, fallback, errorTextMap())
   if (!parsed.ok || parsed.body === null) {
-    throw new ApiError(parsed.errorCode ?? 'unknown', response.status, parsed.errorMessage ?? '文件不可读')
+    throw new ApiError(parsed.errorCode ?? 'unknown', response.status, parsed.errorMessage ?? fallback)
   }
   return parsed.body as unknown as FileView
 }
@@ -232,13 +255,14 @@ async function writeFile(
       cache: 'no-store',
     })
     const raw = await response.text()
-    const parsed = parseApiResponse(response.status, response.ok, raw, '保存失败', ERROR_TEXT)
+    const fallback = tr('apiFallbackSaveFailed')
+    const parsed = parseApiResponse(response.status, response.ok, raw, fallback, errorTextMap())
     if (response.status === 409) {
       const exists = parsed.body?.exists
       return { ok: false, conflict: true, exists: typeof exists === 'boolean' ? exists : undefined }
     }
     if (!parsed.ok || parsed.body === null) {
-      return { ok: false, message: parsed.errorMessage ?? '保存失败' }
+      return { ok: false, message: parsed.errorMessage ?? fallback }
     }
     const payload = parsed.body as unknown as { bytes: number; mtimeMs: number }
     return { ok: true, bytes: payload.bytes, mtimeMs: payload.mtimeMs }
@@ -253,6 +277,8 @@ export const inject = ['slots', 'locale', 'remote']
 
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'agent-instructions-editor: dictionaries')
+  const tNav = typeof ctx.locale.bind === 'function' ? ctx.locale.bind(NS) : null
+  activeTranslate = tNav !== null ? (key, params) => tNav(key, params) : null
 
   // Pushed invalidation: the manual project registry lives in the settings
   // document, so any committed change re-reads it (multi-window sync).
@@ -293,7 +319,8 @@ export function apply(ctx: ClientContext): void {
     name: 'settings.section',
     id: NS,
     order: 42,
-    label: () => '个性化指令',
+    locale: NS,
+    label: () => (tNav !== null ? tNav('title') : zh.title),
     inject: (): InstructionsSectionInjected => ({ readProjects, writeProjects, readChain, readFile, writeFile, pickDirectory, subscribeRefresh }),
   }, InstructionsSection))
 }
