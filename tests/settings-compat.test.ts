@@ -9,7 +9,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
-import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { execSync } from 'node:child_process'
+import { existsSync, realpathSync } from 'node:fs'
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -97,6 +99,39 @@ async function invoke(harness: Harness, method: string, body?: JsonObject, heade
 function projectEntries(body: JsonObject): Array<JsonObject> {
   assert.ok(Array.isArray(body.projects))
   return body.projects as Array<JsonObject>
+}
+
+function canonicalPath(target: unknown): string {
+  assert.equal(typeof target, 'string', `expected path string, got ${typeof target}`)
+  const resolved = realpathSync.native(target as string)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function sameCanonicalPath(actual: unknown, expected: string): boolean {
+  if (typeof actual !== 'string' || actual === '') return false
+  try {
+    return canonicalPath(actual) === canonicalPath(expected)
+  } catch {
+    return false
+  }
+}
+
+function assertSamePath(actual: unknown, expected: string, message?: string): void {
+  assert.equal(canonicalPath(actual), canonicalPath(expected), message)
+}
+
+function windowsShortPath(target: string): string | null {
+  if (process.platform !== 'win32' || target.includes('"') || target.includes('%')) return null
+  try {
+    const out = execSync(`for %I in ("${target}") do @echo %~sI`, {
+      shell: 'cmd.exe',
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    return out !== '' && existsSync(out) ? out : null
+  } catch {
+    return null
+  }
 }
 
 function manualEntry(body: JsonObject, id: string): JsonObject | undefined {
@@ -690,10 +725,10 @@ test('/projects lists local DSH 0.4 workspaces via defaultEnvironmentId and skip
     const res = await invoke(harness, 'GET')
     assert.equal(res.status, 200, JSON.stringify(res.body))
     const entries = projectEntries(res.body)
-    const localReal = await realpath(dirs.existing)
     assert.equal(entries.length, 1, JSON.stringify(entries))
     assert.equal(entries[0].id, `session:${dirs.existing}`)
-    assert.equal(entries[0].dir, localReal)
+    assertSamePath(entries[0].dir, dirs.existing)
+    assertSamePath(entries[0].realpath, dirs.existing)
     assert.equal(entries[0].label, 'Local Project')
     assert.equal(entries[0].source, 'session')
   }, { workspaceRegistry })
@@ -709,10 +744,10 @@ test('/projects keeps legacy DSH 0.2/0.3 workspace.path registries working', asy
     const res = await invoke(harness, 'GET')
     assert.equal(res.status, 200, JSON.stringify(res.body))
     const entries = projectEntries(res.body)
-    const localReal = await realpath(dirs.existing)
     assert.equal(entries.length, 1, JSON.stringify(entries))
     assert.equal(entries[0].id, `session:${dirs.existing}`)
-    assert.equal(entries[0].dir, localReal)
+    assertSamePath(entries[0].dir, dirs.existing)
+    assertSamePath(entries[0].realpath, dirs.existing)
     assert.equal(entries[0].label, 'Legacy Project')
   }, { workspaceRegistry })
 })
@@ -735,14 +770,17 @@ test('/projects only includes valid local session cwds and skips missing, relati
     const res = await invoke(harness, 'GET')
     assert.equal(res.status, 200, JSON.stringify(res.body))
     const entries = projectEntries(res.body)
-    const existingReal = await realpath(dirs.existing)
-    const otherReal = await realpath(dirs.other)
-    const addedReal = await realpath(dirs.added)
     assert.equal(entries.length, 1, JSON.stringify(entries))
     assert.equal(entries[0].source, 'session')
     assert.equal(entries[0].id, `session:${dirs.existing}`)
-    assert.equal(entries[0].dir, existingReal)
-    assert.ok(!entries.some((entry) => entry.dir === otherReal || entry.dir === addedReal))
+    assertSamePath(entries[0].dir, dirs.existing)
+    assertSamePath(entries[0].realpath, dirs.existing)
+    assert.ok(!entries.some((entry) =>
+      sameCanonicalPath(entry.dir, dirs.other)
+      || sameCanonicalPath(entry.dir, dirs.added)
+      || sameCanonicalPath(entry.realpath, dirs.other)
+      || sameCanonicalPath(entry.realpath, dirs.added),
+    ))
   }, { sessionQuery })
 })
 
@@ -840,7 +878,10 @@ test('/projects service restart unlinks disposed workspaceRegistry and sessionQu
     const entries = projectEntries(second.body)
     assert.equal(entries.length, 2)
     assert.equal(entries[0].label, 'New WS', 'workspaceRegistry precedence must stay ahead of sessionQuery')
-    assert.equal(entries[1].dir, await realpath(sessDir))
+    assertSamePath(entries[0].dir, wsDir2)
+    assertSamePath(entries[0].realpath, wsDir2)
+    assertSamePath(entries[1].dir, sessDir)
+    assertSamePath(entries[1].realpath, sessDir)
   } finally {
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome
@@ -848,6 +889,63 @@ test('/projects service restart unlinks disposed workspaceRegistry and sessionQu
     else process.env.DSH_AGENTS_HOME = prevAgents
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('/projects canonical path equivalence matches Windows 8.3 short/case-variant aliases and rejects unrelated directories', async () => {
+  const state = {
+    aliasDir: '',
+    sessionDir: '',
+  }
+  const workspaceRegistry = {
+    list: () => [{ title: 'Short Path Workspace', defaultEnvironmentId: 'env-alias' }],
+    environments: {
+      get: (id: string) => (id === 'env-alias' ? { resources: [{ kind: 'dir', path: state.aliasDir }] } : undefined),
+    },
+  }
+  const sessionQuery = {
+    listSessions: async () => [{ header: { cwd: state.sessionDir, createdAt: 42 } }],
+  }
+
+  await withFixture({}, async (root, harness) => {
+    const longDir = path.join(root, 'long-workspace-name-for-83-test')
+    const siblingDir = path.join(root, 'unrelated-workspace-sibling')
+    await Promise.all([mkdir(longDir, { recursive: true }), mkdir(siblingDir, { recursive: true })])
+
+    const longReal = realpathSync.native(longDir)
+    let aliasDir: string
+    let caseVariantDir: string | null = null
+    if (process.platform === 'win32') {
+      const shortDir = windowsShortPath(longDir)
+      caseVariantDir = path.join(path.dirname(longReal), path.basename(longReal).toUpperCase())
+      assert.notEqual(caseVariantDir, longReal)
+      aliasDir = shortDir !== null && shortDir !== longReal ? shortDir : caseVariantDir
+    } else {
+      aliasDir = path.join(root, 'symlink-workspace-alias')
+      await symlink(longDir, aliasDir)
+    }
+    assert.notEqual(aliasDir, longReal, 'test must exercise a non-literal alias path')
+
+    state.aliasDir = aliasDir
+    state.sessionDir = caseVariantDir ?? longReal
+
+    const res = await invoke(harness, 'GET')
+    assert.equal(res.status, 200, JSON.stringify(res.body))
+    const entries = projectEntries(res.body)
+    assert.equal(entries.length, 1, 'equivalent alias and canonical session cwd must dedup into one project')
+    assert.equal(entries[0].label, 'Short Path Workspace')
+    assert.equal(entries[0].dir, aliasDir)
+    assertSamePath(entries[0].dir, longDir)
+    assertSamePath(entries[0].dir, longReal)
+    assertSamePath(entries[0].realpath, longReal)
+    assert.equal(sameCanonicalPath(entries[0].dir, longReal), true)
+    assert.equal(sameCanonicalPath(entries[0].dir, siblingDir), false)
+    assert.equal(sameCanonicalPath(entries[0].realpath, siblingDir), false)
+    assert.throws(() => assertSamePath(entries[0].dir, siblingDir))
+    if (caseVariantDir !== null) {
+      assertSamePath(caseVariantDir, longReal)
+      assert.equal(sameCanonicalPath(caseVariantDir, siblingDir), false)
+    }
+  }, { workspaceRegistry, sessionQuery })
 })
 
 test('/projects returns structured JSON 500 projects-failed on unexpected projectsView error', async () => {
