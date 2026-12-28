@@ -1,5 +1,14 @@
 # 更新记录 / Changelog
 
+## 0.3.2（2026-12-28）
+
+- 适配 DSH 0.4.0-rc.1 的 Workspace 环境契约：工作区目录改为通过 `Workspace.defaultEnvironmentId` 与 `workspaceRegistry.environments`（`get(id)` 的 `resources` 首项目录，或 `mainDirectory(id)`）解析，不再读取已被移除的 `Workspace.path`；修复打开面板时项目列表请求抛出未捕获异常、被宿主 WebServer 返回空响应体 HTTP 400 的问题。
+- 保留 DSH 0.2 / 0.3 的 `workspace.path` 旧契约回退；对远程宿主 / 远程环境 / 非目录资源 / 缺失或抛错的环境、以及异常的会话记录逐项防御性跳过，单个坏工作区不再影响其余工作区列表。
+- `GET /agent-instructions/api/projects` 读取失败时改为记录日志并返回结构化 JSON `500 projects-failed`，不再向宿主抛出未捕获异常；本轮未改动客户端界面、依赖、锁文件、`dsh.client.inject` 或 `files` 白名单。
+- Adapt to the DSH 0.4.0-rc.1 workspace environment contract: workspace directories now resolve through `Workspace.defaultEnvironmentId` and `workspaceRegistry.environments` (the first directory resource from `get(id).resources`, or `mainDirectory(id)`) instead of the removed `Workspace.path`, fixing an uncaught exception on the projects list request that the host WebServer surfaced as an empty-body HTTP 400.
+- Keep the legacy DSH 0.2 / 0.3 `workspace.path` contract as fallback, and defensively skip remote hosts, remote environments, non-directory resources, missing or throwing environments, and malformed session records so one bad workspace never hides the others.
+- `GET /agent-instructions/api/projects` now catches read failures, logs them, and returns structured JSON `500 projects-failed` instead of letting an uncaught exception bubble out of the route; client UI, dependencies, lockfile, `dsh.client.inject` and the `files` whitelist are unchanged.
+
 ## 0.3.1（2026-12-22）
 
 - 重设计设置页布局：移除标题下方与页面底部的两段长说明，改为单行页头 + 按需展开的「规则与说明」面板（加载顺序、独立预算、生效时机、嵌套目录四项），默认收起。

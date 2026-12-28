@@ -37,6 +37,7 @@ import {
   ancestorChain,
   buildChain,
   buildGlobalChain,
+  collectWorkspaceEntries,
   DEFAULT_MAX_BYTES,
   dirKey,
   dshHomeDisplay,
@@ -44,6 +45,7 @@ import {
   enqueueWrite,
   evaluateDualChainBudget,
   findProjectRoot,
+  hasRemoteHost,
   MAX_SOURCE_BYTES,
   mergeSessionWorkspaces,
   readStrictUtf8File,
@@ -53,7 +55,7 @@ import {
   statFile,
   USER_GLOBAL_FILE,
 } from './chain.ts'
-import type { GlobalRootId } from './chain.ts'
+import type { GlobalRootId, SessionRecordLike, WorkspaceRegistryLike } from './chain.ts'
 
 /** Optional third argument passed by the DSH 0.3 WebServer after auth. */
 interface AdmittedPeerLike {
@@ -208,22 +210,16 @@ interface ProjectEntry {
  */
 type SessionWorkspace = { dir: string; label?: string }
 
-let sessionWorkspaceSource: () => Promise<SessionWorkspace[]> = async () => []
-
 /** Directories never worth listing as projects. */
-function isNoiseDir(dir: string): boolean {
-  const resolved = path.resolve(dir)
+function isNoiseDir(dir: unknown): boolean {
+  if (typeof dir !== 'string' || dir.trim() === '' || !path.isAbsolute(dir.trim())) return true
+  const resolved = path.resolve(dir.trim())
   if (path.dirname(resolved) === resolved) return true // filesystem root
   const home = resolveDshHome()
   if (resolved === home || resolved === path.dirname(home)) return true
   const agentsHome = resolveAgentsHome()
   if (resolved === agentsHome || resolved === path.dirname(agentsHome)) return true
   return resolved === path.resolve(os.homedir()) || resolved === os.tmpdir()
-}
-
-async function recentSessionWorkspaces(): Promise<SessionWorkspace[]> {
-  const registry = await sessionWorkspaceSource()
-  return registry.filter((entry) => !isNoiseDir(entry.dir))
 }
 
 async function safeRealpath(target: string): Promise<string | null> {
@@ -244,6 +240,51 @@ export function apply(ctx: Context, config: Config): void {
   let configEditorService: ConfigEditor | undefined
   let settingsFailure: string | undefined
   let entryId: string | undefined
+
+  // Per-apply active service slots: replacing them on fiber restart and
+  // clearing on dispose keeps O(1) lookup, never retains disposed service
+  // instances, and always preserves deterministic precedence (workspaceRegistry
+  // before sessionQuery).
+  let activeWorkspaceRegistry: WorkspaceRegistryLike | undefined
+  let activeSessionQuery: { listSessions: () => Promise<unknown> } | undefined
+
+  const recentSessionWorkspaces = async (): Promise<SessionWorkspace[]> => {
+    let entries: SessionWorkspace[] = []
+    const registry = activeWorkspaceRegistry
+    if (registry !== undefined) {
+      try {
+        entries = collectWorkspaceEntries(registry)
+      } catch {
+        entries = []
+      }
+    }
+    const query = activeSessionQuery
+    if (query !== undefined) {
+      try {
+        const rawRecords: unknown = await query.listSessions()
+        if (Array.isArray(rawRecords)) {
+          const records: SessionRecordLike[] = []
+          for (const record of rawRecords) {
+            try {
+              const header = (record as { header?: Record<string, unknown> } | null | undefined)?.header
+              if (header === null || header === undefined || typeof header !== 'object') continue
+              if (hasRemoteHost({ hostId: header.hostId, host: header.executionHost })) continue
+              if (typeof header.cwd !== 'string') continue
+              const cwd = header.cwd.trim()
+              if (cwd === '' || !path.isAbsolute(cwd)) continue
+              records.push({ cwd, createdAt: header.createdAt })
+            } catch {
+              continue
+            }
+          }
+          entries = mergeSessionWorkspaces(entries, records, { isNoise: isNoiseDir })
+        }
+      } catch {
+        // best effort — workspace registry entries remain usable
+      }
+    }
+    return entries.filter((entry) => !isNoiseDir(entry.dir))
+  }
 
   // 0.2.x: the settings service (SettingsForms) projects the plugin's
   // exported Config schema per profile entry — there is no runtime
@@ -287,49 +328,21 @@ export function apply(ctx: Context, config: Config): void {
 
   // Auto-discovered projects, best effort: the durable workspace registry
   // first, then the most recent distinct session cwds that the registry
-  // does not already cover. Each source wires at most once — ctx.inject
-  // callbacks can re-fire when a service fiber restarts, and re-wrapping
-  // would duplicate every entry.
-  let registryWired = false
-  let sessionQueryWired = false
-
+  // does not already cover. Slot assignment (instead of closure wrapping)
+  // ensures service fiber restarts replace the reference cleanly with no leak.
   ctx.inject(['workspaceRegistry'], (wctx: Context) => {
-    if (registryWired) return
-    registryWired = true
-    // Re-arm on fiber dispose so a restarted service is re-wired with a fresh
-    // closure instead of hanging on the destroyed instance.
-    wctx.effect(() => () => { registryWired = false }, 'agent-instructions-editor: registry source lifetime')
-    const registrySource = sessionWorkspaceSource
-    sessionWorkspaceSource = async () => {
-      const fromRegistry = await registrySource()
-      try {
-        return [
-          ...fromRegistry,
-          ...wctx.workspaceRegistry.list().map((workspace) => ({ dir: workspace.path, label: workspace.title })),
-        ]
-      } catch {
-        return fromRegistry
-      }
-    }
+    const current = wctx.workspaceRegistry as unknown as WorkspaceRegistryLike
+    activeWorkspaceRegistry = current
+    wctx.effect(() => () => {
+      if (activeWorkspaceRegistry === current) activeWorkspaceRegistry = undefined
+    }, 'agent-instructions-editor: registry source lifetime')
   })
   ctx.inject(['sessionQuery'], (qctx: Context) => {
-    if (sessionQueryWired) return
-    sessionQueryWired = true
-    // Same re-arm contract as the registry wrap above.
-    qctx.effect(() => () => { sessionQueryWired = false }, 'agent-instructions-editor: session-query source lifetime')
-    const previousSource = sessionWorkspaceSource
-    sessionWorkspaceSource = async () => {
-      const fromPrevious = await previousSource()
-      try {
-        const records = await qctx.sessionQuery.listSessions()
-        return mergeSessionWorkspaces(fromPrevious, records.map((record) => ({
-          cwd: record.header.cwd,
-          createdAt: record.header.createdAt,
-        })), { isNoise: isNoiseDir })
-      } catch {
-        return fromPrevious
-      }
-    }
+    const current = qctx.sessionQuery as unknown as { listSessions: () => Promise<unknown> }
+    activeSessionQuery = current
+    qctx.effect(() => () => {
+      if (activeSessionQuery === current) activeSessionQuery = undefined
+    }, 'agent-instructions-editor: session-query source lifetime')
   })
 
   const manualProjects = (): Record<string, string> => {
@@ -521,7 +534,12 @@ export function apply(ctx: Context, config: Config): void {
             sendJson(res, 503, { ok: false, error: 'not-ready', message: settingsFailure ?? '设置服务尚未就绪或未定位到自身 profile 条目。' })
             return
           }
-          sendJson(res, 200, { ok: true, ...(await projectsView()) })
+          try {
+            sendJson(res, 200, { ok: true, ...(await projectsView()) })
+          } catch (error) {
+            console.error('[agent-instructions-editor] projects read failed:', error)
+            sendJson(res, 500, { ok: false, error: 'projects-failed', message: '读取项目列表失败，请稍后重试。' })
+          }
           return
         }
         if (req.method !== 'POST') {

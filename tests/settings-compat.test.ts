@@ -103,7 +103,12 @@ function manualEntry(body: JsonObject, id: string): JsonObject | undefined {
   return projectEntries(body).find((entry) => entry.id === `manual:${id}`)
 }
 
-async function createHarness(home: string, initial: Record<string, string>): Promise<Harness> {
+interface HarnessMocks {
+  workspaceRegistry?: unknown
+  sessionQuery?: unknown
+}
+
+async function createHarness(home: string, initial: Record<string, string>, mocks: HarnessMocks = {}): Promise<Harness> {
   const initialConfig = { manualProjects: clone(initial) }
   const entry: Entry = {
     id: 'fiber-entry-1',
@@ -162,6 +167,8 @@ async function createHarness(home: string, initial: Record<string, string>): Pro
       if (service === 'settings') callback({ settings })
       else if (service === 'configEditor') callback({ configEditor })
       else if (service === 'webServer') callback({ webServer, effect: (effect: () => unknown) => effect() })
+      else if (service === 'workspaceRegistry' && mocks.workspaceRegistry !== undefined) callback({ workspaceRegistry: mocks.workspaceRegistry, effect: (effect: () => unknown) => effect() })
+      else if (service === 'sessionQuery' && mocks.sessionQuery !== undefined) callback({ sessionQuery: mocks.sessionQuery, effect: (effect: () => unknown) => effect() })
     },
     effect: (effect: () => unknown) => effect(),
   }
@@ -179,6 +186,7 @@ interface FixtureHomes {
 async function withFixture(
   initial: Record<string, string>,
   callback: (root: string, harness: Harness, dirs: Record<string, string>, homes: FixtureHomes) => Promise<void>,
+  mocks: HarnessMocks = {},
 ): Promise<void> {
   const root = await mkdtemp(path.join(os.tmpdir(), 'aie-settings-compat-'))
   const home = path.join(root, 'dsh-home')
@@ -196,7 +204,7 @@ async function withFixture(
   process.env.DSH_HOME = home
   process.env.DSH_AGENTS_HOME = agentsHome
   try {
-    const harness = await createHarness(home, initial)
+    const harness = await createHarness(home, initial, mocks)
     await callback(root, harness, dirs, { dshHome: home, agentsHome })
   } finally {
     if (previousHome === undefined) delete process.env.DSH_HOME
@@ -641,5 +649,222 @@ test('all three routes accept owner and legacy undefined peers but reject non-ow
         assert.equal(rejected.body.error, 'owner-required')
       }
     }
+  })
+})
+
+// ── DSH 0.4 workspace environment contract & defensive /projects handling ──
+
+test('/projects lists local DSH 0.4 workspaces via defaultEnvironmentId and skips remote/missing/throwing ones', async () => {
+  const state = {
+    localDir: '',
+    remoteDir: '',
+    workspaces: [] as Array<Record<string, unknown>>,
+  }
+  const environments = {
+    get: (id: string): unknown => {
+      if (id === 'env-local') return { resources: [{ kind: 'dir', path: state.localDir }] }
+      if (id === 'env-remote') return { hostId: 'ssh-1', resources: [{ kind: 'dir', path: state.remoteDir }] }
+      if (id === 'env-remote-resource') return { resources: [{ kind: 'dir', path: state.remoteDir, hostId: 'ssh-2' }] }
+      if (id === 'env-throws') throw new Error('EnvironmentUnknownError')
+      if (id === 'env-nondir') return { resources: [{ kind: 'remote', path: state.localDir }] }
+      if (id === 'env-relative') return { resources: [{ kind: 'dir', path: 'relative/workspace' }] }
+      return undefined
+    },
+  }
+  const workspaceRegistry = { list: () => state.workspaces, environments }
+
+  await withFixture({}, async (_root, harness, dirs) => {
+    state.localDir = dirs.existing
+    state.remoteDir = dirs.other
+    state.workspaces = [
+      { title: 'Local Project', defaultEnvironmentId: 'env-local' },
+      { title: 'Missing', defaultEnvironmentId: 'env-missing' },
+      { title: 'Remote', defaultEnvironmentId: 'env-remote' },
+      { title: 'Remote Resource', defaultEnvironmentId: 'env-remote-resource' },
+      { title: 'Throws', defaultEnvironmentId: 'env-throws' },
+      { title: 'NonDir', defaultEnvironmentId: 'env-nondir' },
+      { title: 'Relative', defaultEnvironmentId: 'env-relative' },
+      { title: 'Workspace Remote', defaultEnvironmentId: 'env-local', hostId: 'ssh-3' },
+    ]
+
+    const res = await invoke(harness, 'GET')
+    assert.equal(res.status, 200, JSON.stringify(res.body))
+    const entries = projectEntries(res.body)
+    const localReal = await realpath(dirs.existing)
+    assert.equal(entries.length, 1, JSON.stringify(entries))
+    assert.equal(entries[0].id, `session:${dirs.existing}`)
+    assert.equal(entries[0].dir, localReal)
+    assert.equal(entries[0].label, 'Local Project')
+    assert.equal(entries[0].source, 'session')
+  }, { workspaceRegistry })
+})
+
+test('/projects keeps legacy DSH 0.2/0.3 workspace.path registries working', async () => {
+  const state = { workspaces: [] as Array<Record<string, unknown>> }
+  const workspaceRegistry = { list: () => state.workspaces }
+
+  await withFixture({}, async (_root, harness, dirs) => {
+    state.workspaces = [{ path: dirs.existing, title: 'Legacy Project' }]
+
+    const res = await invoke(harness, 'GET')
+    assert.equal(res.status, 200, JSON.stringify(res.body))
+    const entries = projectEntries(res.body)
+    const localReal = await realpath(dirs.existing)
+    assert.equal(entries.length, 1, JSON.stringify(entries))
+    assert.equal(entries[0].id, `session:${dirs.existing}`)
+    assert.equal(entries[0].dir, localReal)
+    assert.equal(entries[0].label, 'Legacy Project')
+  }, { workspaceRegistry })
+})
+
+test('/projects only includes valid local session cwds and skips missing, relative and remote ones', async () => {
+  const state = { records: [] as unknown[] }
+  const sessionQuery = { listSessions: async () => state.records }
+
+  await withFixture({}, async (_root, harness, dirs) => {
+    state.records = [
+      { header: { cwd: dirs.existing, createdAt: 10 } },
+      { header: { cwd: undefined, createdAt: 11 } },
+      { header: { cwd: 'relative/session', createdAt: 12 } },
+      { header: { cwd: dirs.other, hostId: 'remote-host', createdAt: 13 } },
+      { header: { cwd: dirs.added, executionHost: 'remote-exec', createdAt: 14 } },
+      { header: null },
+      null,
+    ]
+
+    const res = await invoke(harness, 'GET')
+    assert.equal(res.status, 200, JSON.stringify(res.body))
+    const entries = projectEntries(res.body)
+    const existingReal = await realpath(dirs.existing)
+    const otherReal = await realpath(dirs.other)
+    const addedReal = await realpath(dirs.added)
+    assert.equal(entries.length, 1, JSON.stringify(entries))
+    assert.equal(entries[0].source, 'session')
+    assert.equal(entries[0].id, `session:${dirs.existing}`)
+    assert.equal(entries[0].dir, existingReal)
+    assert.ok(!entries.some((entry) => entry.dir === otherReal || entry.dir === addedReal))
+  }, { sessionQuery })
+})
+
+test('/projects service restart unlinks disposed workspaceRegistry and sessionQuery without duplicating or inverting order', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'aie-restart-'))
+  const dshHome = path.join(root, 'dsh-home')
+  const agentsHome = path.join(root, 'agents-home')
+  const wsDir1 = path.join(root, 'ws-1')
+  const wsDir2 = path.join(root, 'ws-2')
+  const sessDir = path.join(root, 'sess-1')
+  await Promise.all([dshHome, agentsHome, wsDir1, wsDir2, sessDir].map((d) => mkdir(d, { recursive: true })))
+  const prevHome = process.env.DSH_HOME
+  const prevAgents = process.env.DSH_AGENTS_HOME
+  process.env.DSH_HOME = dshHome
+  process.env.DSH_AGENTS_HOME = agentsHome
+  try {
+    let oldRegistryCalls = 0
+    let oldQueryCalls = 0
+    const injectCallbacks = new Map<string, (serviceCtx: Record<string, unknown>) => void>()
+    const routes = new Map<string, Route>()
+    const fiber = { uid: 'restart-fiber' }
+    const entry = { options: { id: name }, fiber }
+    const settings = {
+      writable: true,
+      describe: () => [{ ns: name, revision: 1, value: { manualProjects: {} }, user: { manualProjects: {} } }],
+    }
+    const configEditor = { entries: () => [entry] }
+    const webServer = {
+      register: (spec: { path: string; handler: Route }) => {
+        routes.set(spec.path, spec.handler)
+        return () => routes.delete(spec.path)
+      },
+    }
+    const ctx = {
+      fiber,
+      inject: (services: string[], cb: (sctx: Record<string, unknown>) => void) => {
+        injectCallbacks.set(services[0], cb)
+        if (services[0] === 'settings') cb({ settings })
+        else if (services[0] === 'configEditor') cb({ configEditor })
+        else if (services[0] === 'webServer') cb({ webServer, effect: (fn: () => unknown) => fn() })
+      },
+      effect: (fn: () => unknown) => fn(),
+    }
+    apply(ctx as never, {})
+
+    let disposeReg1: (() => void) | undefined
+    let disposeQuery1: (() => void) | undefined
+    injectCallbacks.get('workspaceRegistry')?.({
+      workspaceRegistry: {
+        list: () => { oldRegistryCalls += 1; return [{ title: 'Old WS', defaultEnvironmentId: 'e1' }] },
+        environments: { get: () => ({ resources: [{ kind: 'dir', path: wsDir1 }] }) },
+      },
+      effect: (fn: () => () => void) => { disposeReg1 = fn() },
+    })
+    injectCallbacks.get('sessionQuery')?.({
+      sessionQuery: {
+        listSessions: async () => { oldQueryCalls += 1; return [{ header: { cwd: sessDir, createdAt: 10 } }] },
+      },
+      effect: (fn: () => () => void) => { disposeQuery1 = fn() },
+    })
+
+    const getProjects = async () => {
+      const route = routes.get('/agent-instructions/api/projects')!
+      const pair = request('/agent-instructions/api/projects', 'GET', undefined)
+      await route(pair.req, pair.res as unknown as ServerResponse)
+      return { status: pair.res.statusCode, body: JSON.parse(pair.res.body) as JsonObject }
+    }
+
+    const first = await getProjects()
+    assert.equal(first.status, 200)
+    assert.equal(oldRegistryCalls, 1)
+    assert.equal(oldQueryCalls, 1)
+
+    // Dispose both old service fibers and re-inject fresh instances (registry AFTER query).
+    disposeReg1?.()
+    disposeQuery1?.()
+    injectCallbacks.get('sessionQuery')?.({
+      sessionQuery: {
+        listSessions: async () => [{ header: { cwd: sessDir, createdAt: 20 } }],
+      },
+      effect: (fn: () => () => void) => { fn() },
+    })
+    injectCallbacks.get('workspaceRegistry')?.({
+      workspaceRegistry: {
+        list: () => [{ title: 'New WS', defaultEnvironmentId: 'e2' }],
+        environments: { get: () => ({ resources: [{ kind: 'dir', path: wsDir2 }] }) },
+      },
+      effect: (fn: () => () => void) => { fn() },
+    })
+
+    const second = await getProjects()
+    assert.equal(second.status, 200)
+    assert.equal(oldRegistryCalls, 1, 'disposed workspaceRegistry must not be called again')
+    assert.equal(oldQueryCalls, 1, 'disposed sessionQuery must not be called again')
+    const entries = projectEntries(second.body)
+    assert.equal(entries.length, 2)
+    assert.equal(entries[0].label, 'New WS', 'workspaceRegistry precedence must stay ahead of sessionQuery')
+    assert.equal(entries[1].dir, await realpath(sessDir))
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    if (prevAgents === undefined) delete process.env.DSH_AGENTS_HOME
+    else process.env.DSH_AGENTS_HOME = prevAgents
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('/projects returns structured JSON 500 projects-failed on unexpected projectsView error', async () => {
+  await withFixture({}, async (_root, harness) => {
+    const origDescribe = harness.settings.describe.bind(harness.settings)
+    let calls = 0
+    harness.settings.describe = (() => {
+      calls += 1
+      // First call inside GET /projects is resolveEntryId/projectsView -> force throw inside manualProjects
+      if (calls >= 2) throw new Error('simulated settings failure')
+      return origDescribe()
+    }) as typeof harness.settings.describe
+
+    const res = await invoke(harness, 'GET')
+    assert.equal(res.status, 500)
+    assert.equal(res.body.ok, false)
+    assert.equal(res.body.error, 'projects-failed')
+    assert.equal(typeof res.body.message, 'string')
   })
 })

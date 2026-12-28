@@ -47,7 +47,7 @@ DeepSeek Harness 的个性化指令编辑插件：在 Web 设置页里直接编�
 
 ## 宿主与桌面端兼容
 
-版本 **0.3.1** 适配 DeepSeek Harness 0.3（基于 0.3.0，针对 `0.3.0-rc.4` 适配验证）：支持双全局指令根 `$DSH_HOME/AGENTS.md`（默认 `~/.dsh/AGENTS.md`）与 `$DSH_AGENTS_HOME/AGENTS.md`（默认 `~/.agents/AGENTS.md`）及同组去重，全局链与项目链各自适用独立的默认 64.0 KB 预算，并与 DSH 0.3 的 `dsh-fs` 一致地拒绝含空字节或无效 UTF-8 的 `not-text` 文件。桌面客户端沿用 Web 插件界面，无需另一份桌面专用包。变更记录见 [CHANGELOG.md](./CHANGELOG.md)。
+版本 **0.3.2** 适配 DeepSeek Harness 0.3（基于 0.3.0，针对 `0.3.0-rc.4` 适配验证）：支持双全局指令根 `$DSH_HOME/AGENTS.md`（默认 `~/.dsh/AGENTS.md`）与 `$DSH_AGENTS_HOME/AGENTS.md`（默认 `~/.agents/AGENTS.md`）及同组去重，全局链与项目链各自适用独立的默认 64.0 KB 预算，并与 DSH 0.3 的 `dsh-fs` 一致地拒绝含空字节或无效 UTF-8 的 `not-text` 文件。在 DSH 0.4.0-rc.1 上，从环境注册表读取本地工作区目录。桌面客户端沿用 Web 插件界面，无需另一份桌面专用包。变更记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
 **仍使用 DSH 0.2 的用户请保留插件 0.2.6**（npm 安装指定 `dsh-agent-instructions-editor@0.2.6`）；**仍使用 DSH 0.1 的用户请保留插件 0.1.2**（npm 安装指定 `dsh-agent-instructions-editor@0.1.2`），不要直接升级到本版。类型检查与单元测试的 devDependencies 仍锁定在 DSH `0.2.0-rc.2`；0.3 路由的 `auth: 'required'` 契约通过模块增补声明，运行时适配目标为 DSH 0.3（已在本机 `0.3.0-rc.4` 桌面端做静态兼容核对）。
 
@@ -95,8 +95,8 @@ dsh plugin --profile web add dsh-agent-instructions-editor@latest
 其他安装方式：
 
 ```sh
-# npm 安装不可用时，可改为从 GitHub 固定 0.3.1 tag 安装
-dsh plugin --profile web add github:MaRi23333/dsh-agent-instructions-editor#v0.3.1
+# npm 安装不可用时，可改为从 GitHub 固定 0.3.2 tag 安装
+dsh plugin --profile web add github:MaRi23333/dsh-agent-instructions-editor#v0.3.2
 ```
 
 两种方式都在重启 dsh web 后生效。

@@ -279,6 +279,143 @@ export interface SessionWorkspaceLike {
   label?: string
 }
 
+// ── workspace registry resolution (DSH 0.2/0.3 path, DSH 0.4 environments) ──
+
+export interface WorkspaceResourceLike {
+  kind?: unknown
+  path?: unknown
+  hostId?: unknown
+  host?: unknown
+}
+
+export interface WorkspaceEnvironmentLike {
+  resources?: readonly WorkspaceResourceLike[]
+  hostId?: unknown
+  host?: unknown
+}
+
+export interface WorkspaceEnvironmentsLike {
+  get?: (id: string) => WorkspaceEnvironmentLike | undefined
+  mainDirectory?: (id: string) => string
+}
+
+export interface WorkspaceLike {
+  path?: unknown
+  title?: unknown
+  defaultEnvironmentId?: unknown
+  hostId?: unknown
+  host?: unknown
+}
+
+export interface WorkspaceRegistryLike {
+  list: () => readonly WorkspaceLike[]
+  environments?: WorkspaceEnvironmentsLike
+}
+
+function hasHostMarker(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) return false
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase()
+    return trimmed !== '' && trimmed !== 'local'
+  }
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    if (typeof record.kind === 'string' && record.kind.trim().toLowerCase() === 'local') return false
+    if (typeof record.id === 'string' && record.id.trim().toLowerCase() === 'local') return false
+    return Object.keys(record).length > 0
+  }
+  return true
+}
+
+/** True when the value names a remote host (never a local filesystem path). */
+export function hasRemoteHost(value: { hostId?: unknown; host?: unknown } | null | undefined): boolean {
+  if (value === null || value === undefined || typeof value !== 'object') return false
+  return hasHostMarker(value.hostId) || hasHostMarker(value.host)
+}
+
+/** True when the value is a non-blank absolute path usable as a local directory. */
+export function isUsableLocalDir(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '' && path.isAbsolute(value.trim())
+}
+
+/**
+ * Resolve the local working directory of one workspace.
+ *
+ * DSH 0.4 removed `Workspace.path`: each workspace carries
+ * `defaultEnvironmentId` and the registry's `environments` collection maps it
+ * to a resource list whose first directory resource is the main directory.
+ * DSH 0.2/0.3 workspaces still expose a direct `path` and remain supported.
+ * Remote hosts, non-directory resources, missing environments and malformed
+ * values all resolve to `null` instead of throwing.
+ */
+export function resolveWorkspaceDir(
+  workspace: WorkspaceLike | null | undefined,
+  environments?: WorkspaceEnvironmentsLike,
+): string | null {
+  if (!workspace || typeof workspace !== 'object' || hasRemoteHost(workspace)) return null
+
+  const envId = workspace.defaultEnvironmentId
+  if (typeof envId === 'string' && envId.trim() !== '' && environments != null && typeof environments === 'object') {
+    if (typeof environments.get === 'function') {
+      try {
+        const env = environments.get(envId)
+        if (!env || typeof env !== 'object' || hasRemoteHost(env)) return null
+        const main = Array.isArray(env.resources) ? env.resources[0] : undefined
+        if (!main || typeof main !== 'object') return null
+        if (main.kind !== undefined && main.kind !== 'dir') return null
+        if (hasRemoteHost(main)) return null
+        return isUsableLocalDir(main.path) ? main.path.trim() : null
+      } catch {
+        return null
+      }
+    }
+    if (typeof environments.mainDirectory === 'function') {
+      try {
+        const dir = environments.mainDirectory(envId)
+        return isUsableLocalDir(dir) ? dir.trim() : null
+      } catch {
+        return null
+      }
+    }
+    // envId is present and environments could not yield a local directory:
+    // never fall through to legacy fields in that case.
+    return null
+  }
+
+  if (isUsableLocalDir(workspace.path)) return workspace.path.trim()
+  return null
+}
+
+/**
+ * Collect local workspace entries from a registry. Each workspace is resolved
+ * inside its own try/catch so one throwing or malformed entry never hides the
+ * remaining workspaces; `environments` being absent keeps the legacy path
+ * fallback working unchanged.
+ */
+export function collectWorkspaceEntries(registry: WorkspaceRegistryLike | null | undefined): SessionWorkspaceLike[] {
+  if (!registry || typeof registry.list !== 'function') return []
+  let workspaces: unknown
+  try {
+    workspaces = registry.list()
+  } catch {
+    return []
+  }
+  if (!Array.isArray(workspaces)) return []
+  const entries: SessionWorkspaceLike[] = []
+  for (const item of workspaces) {
+    try {
+      const workspace = item as WorkspaceLike | null | undefined
+      const dir = resolveWorkspaceDir(workspace, registry.environments)
+      if (dir === null) continue
+      const label = typeof workspace?.title === 'string' && workspace.title.trim() !== '' ? workspace.title : undefined
+      entries.push({ dir, ...(label !== undefined ? { label } : {}) })
+    } catch {
+      continue
+    }
+  }
+  return entries
+}
+
 // ── per-target write serialization (AIE-WRITE-006) ─────────────────────────
 
 /** One settled tail promise per resolved target path. */

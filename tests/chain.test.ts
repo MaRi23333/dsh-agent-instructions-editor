@@ -14,15 +14,19 @@ import {
   ancestorChain,
   buildChain,
   buildGlobalChain,
+  collectWorkspaceEntries,
   dshHomeDisplay,
   expandHomePath,
   findProjectRoot,
   GLOBAL_ROOT_IDS,
+  hasRemoteHost,
+  isUsableLocalDir,
   MAX_SOURCE_BYTES,
   readStrictUtf8File,
   resolveAgentsHome,
   resolveDshHome,
   resolveGlobalTarget,
+  resolveWorkspaceDir,
   statFile,
   userGlobalDisplayPath,
   userGlobalPath,
@@ -437,6 +441,164 @@ test('buildChain rejects NUL and invalid UTF-8 files as not-text and excludes th
     assert.equal(local.dedupWith, undefined)
     // only the valid readable file counts toward the budget
     assert.equal(view.totalBytes, Buffer.byteLength(validText))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+// ── workspace registry resolution (DSH 0.4 environments + 0.2/0.3 path) ────
+
+test('workspace helpers: hasRemoteHost and isUsableLocalDir follow the contract', () => {
+  assert.equal(hasRemoteHost(undefined), false)
+  assert.equal(hasRemoteHost({}), false)
+  assert.equal(hasRemoteHost({ hostId: '' }), false)
+  assert.equal(hasRemoteHost({ hostId: '   ' }), false)
+  assert.equal(hasRemoteHost({ hostId: 'local' }), false)
+  assert.equal(hasRemoteHost({ hostId: ' LOCAL ' }), false)
+  assert.equal(hasRemoteHost({ hostId: false }), false)
+  assert.equal(hasRemoteHost({ host: null }), false)
+  assert.equal(hasRemoteHost({ host: {} }), false)
+  assert.equal(hasRemoteHost({ host: { kind: 'local' } }), false)
+  assert.equal(hasRemoteHost({ host: { id: 'local' } }), false)
+  assert.equal(hasRemoteHost({ hostId: 'ssh-1' }), true)
+  assert.equal(hasRemoteHost({ host: 'remote.example' }), true)
+  assert.equal(hasRemoteHost({ host: { kind: 'remote', id: 'ssh-1' } }), true)
+  const abs = path.join(os.tmpdir(), 'aie-abs')
+  assert.equal(isUsableLocalDir(abs), true)
+  assert.equal(isUsableLocalDir(`  ${abs}  `), true)
+  assert.equal(isUsableLocalDir(''), false)
+  assert.equal(isUsableLocalDir('   '), false)
+  assert.equal(isUsableLocalDir('relative/dir'), false)
+  assert.equal(isUsableLocalDir(undefined), false)
+  assert.equal(isUsableLocalDir(42), false)
+  assert.equal(resolveWorkspaceDir({ defaultEnvironmentId: 'env-1', path: abs }, null as unknown as undefined), abs)
+})
+
+test('resolveWorkspaceDir resolves DSH 0.4 defaultEnvironmentId via environments.get', () => {
+  const root = tmp()
+  try {
+    const workspace = { title: 'Local Project', defaultEnvironmentId: 'env-local' }
+    const environments = {
+      get: (id: string) => id === 'env-local'
+        ? { resources: [{ kind: 'dir', path: root }] }
+        : undefined,
+    }
+    assert.equal(resolveWorkspaceDir(workspace, environments), root)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('resolveWorkspaceDir resolves DSH 0.4 defaultEnvironmentId via environments.mainDirectory', () => {
+  const root = tmp()
+  try {
+    const workspace = { defaultEnvironmentId: 'env-main' }
+    const environments = {
+      mainDirectory: (id: string) => {
+        if (id !== 'env-main') throw new Error('EnvironmentUnknownError')
+        return root
+      },
+    }
+    assert.equal(resolveWorkspaceDir(workspace, environments), root)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('resolveWorkspaceDir skips remote environments, resources and workspaces', () => {
+  const root = tmp()
+  try {
+    const workspace = { defaultEnvironmentId: 'env' }
+    assert.equal(resolveWorkspaceDir(workspace, { get: () => ({ hostId: 'ssh-1', resources: [{ kind: 'dir', path: root }] }) }), null)
+    assert.equal(resolveWorkspaceDir(workspace, { get: () => ({ resources: [{ kind: 'dir', path: root, hostId: 'ssh-2' }] }) }), null)
+    assert.equal(resolveWorkspaceDir({ ...workspace, hostId: 'ssh-3' }, { get: () => ({ resources: [{ kind: 'dir', path: root }] }) }), null)
+    assert.equal(resolveWorkspaceDir(workspace, { get: () => ({ resources: [{ kind: 'remote', path: root }] }) }), null)
+    // environments present but no get/mainDirectory must not fall back to path
+    assert.equal(resolveWorkspaceDir({ ...workspace, path: root }, {}), null)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('resolveWorkspaceDir skips missing/throwing environments and non-absolute paths', () => {
+  const root = tmp()
+  try {
+    const workspace = { defaultEnvironmentId: 'missing' }
+    assert.equal(resolveWorkspaceDir(workspace, { get: () => undefined }), null)
+    assert.equal(resolveWorkspaceDir(workspace, { get: () => { throw new Error('EnvironmentUnknownError') } }), null)
+    assert.equal(resolveWorkspaceDir(workspace, { mainDirectory: () => { throw new Error('EnvironmentUnknownError') } }), null)
+    assert.equal(resolveWorkspaceDir(workspace, { get: () => ({ resources: [] }) }), null)
+    assert.equal(resolveWorkspaceDir(workspace, { get: () => ({ resources: [{ kind: 'dir', path: 'relative/dir' }] }) }), null)
+    assert.equal(resolveWorkspaceDir(workspace, { get: () => ({ resources: [{ kind: 'dir', path: '' }] }) }), null)
+    assert.equal(resolveWorkspaceDir(workspace, { get: () => ({ resources: [{ kind: 'dir', path: '   ' }] }) }), null)
+    assert.equal(resolveWorkspaceDir(workspace, { get: () => ({ resources: [{ kind: 'dir', path: root }] }) }), root)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('collectWorkspaceEntries keeps valid DSH 0.4 entries when another workspace throws or is malformed', () => {
+  const root = tmp()
+  const validA = path.join(root, 'a')
+  const validB = path.join(root, 'b')
+  mkdirSync(validA, { recursive: true })
+  mkdirSync(validB, { recursive: true })
+  try {
+    const environments = {
+      get: (id: string) => {
+        if (id === 'env-a') return { resources: [{ kind: 'dir', path: validA }] }
+        if (id === 'env-b') return { resources: [{ kind: 'dir', path: validB }] }
+        if (id === 'env-throws') throw new Error('EnvironmentUnknownError')
+        return undefined
+      },
+    }
+    const throwingWorkspace = {
+      title: 'Throws',
+      get defaultEnvironmentId(): string {
+        throw new Error('property getter exploded')
+      },
+    }
+    const registry = {
+      list: () => [
+        { title: 'A', defaultEnvironmentId: 'env-a' },
+        null,
+        throwingWorkspace,
+        { title: 'Missing', defaultEnvironmentId: 'env-missing' },
+        { title: 'Remote', defaultEnvironmentId: 'env-a', hostId: 'ssh-1' },
+        { title: 'ThrowingEnv', defaultEnvironmentId: 'env-throws' },
+        { title: 'B', defaultEnvironmentId: 'env-b' },
+      ],
+      environments,
+    }
+    assert.deepEqual(collectWorkspaceEntries(registry), [
+      { dir: validA, label: 'A' },
+      { dir: validB, label: 'B' },
+    ])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('collectWorkspaceEntries tolerates a missing or throwing registry', () => {
+  assert.deepEqual(collectWorkspaceEntries(undefined), [])
+  assert.deepEqual(collectWorkspaceEntries(null), [])
+  assert.deepEqual(collectWorkspaceEntries({ list: () => { throw new Error('boom') } }), [])
+  assert.deepEqual(collectWorkspaceEntries({ list: () => undefined as never }), [])
+})
+
+test('collectWorkspaceEntries keeps DSH 0.2/0.3 legacy workspace.path entries', () => {
+  const root = tmp()
+  try {
+    const legacyDir = path.join(root, 'legacy')
+    mkdirSync(legacyDir, { recursive: true })
+    const registry = {
+      list: () => [
+        { path: legacyDir, title: 'Legacy Project' },
+        { path: 'relative/legacy', title: 'Bad' },
+        { path: undefined, title: 'No Path' },
+      ],
+    }
+    assert.deepEqual(collectWorkspaceEntries(registry), [{ dir: legacyDir, label: 'Legacy Project' }])
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
